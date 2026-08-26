@@ -32,9 +32,21 @@ android {
 
     buildTypes {
         release {
-            // 使用本地 ~/.android/debug.keystore 签名（Flutter 默认 debug 签名）。
-            // 本地构建时此 keystore 固定不变，保证每次产出的 APK 签名一致。
-            signingConfig = signingConfigs.getByName("debug")
+            // 优先使用 android/app/debug.keystore（CI 环境从 GitHub Secret 恢复到此路径，
+            // 内容与开发者本地 ~/.android/debug.keystore 相同，SHA1 78:71:47:AD...）。
+            // 本地开发时此文件不存在则 fallback 到默认 debug 签名（~/.android/debug.keystore），
+            // 两者内容一致，故本地和 CI 构建的 APK 签名相同，可覆盖安装/应用内更新。
+            val storeFile = file("debug.keystore")
+            signingConfig = if (storeFile.exists()) {
+                signingConfigs.create("releaseKeystore") {
+                    this.storeFile = storeFile
+                    storePassword = "android"
+                    keyAlias = "androiddebugkey"
+                    keyPassword = "android"
+                }
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }

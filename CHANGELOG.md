@@ -2,6 +2,13 @@
 
 本文档记录"威智工作汇报器"的版本更新内容。发布脚本会读取对应版本的小节，并同步写入 GitHub Release 描述。
 
+## [1.2.31] - 2026-08-26
+
+### 修复
+
+- 重构 Android 签名配置：在 `build.gradle.kts` 中优先读取 `android/app/debug.keystore`（CI 从 GitHub Secret 恢复该文件），本地构建不存在时 fallback 到默认 debug 签名，确保 CI 与本地构建签名一致（SHA1 `78:71:47:AD:...`），彻底解决后续版本应用内更新"签名不一致"问题。
+- 修复手机端 AI 建议弹窗文本不可见：原 `Expanded` 组件被下方固定元素挤压导致内容区高度为 0，改为 `ConstrainedBox` 设置最小高度 40% 内容区域，外层添加 `SingleChildScrollView` 支持整体滚动，AI 生成文本可正常显示并独立滚动。
+
 ## [1.2.30] - 2026-08-20
 
 ### 修复
