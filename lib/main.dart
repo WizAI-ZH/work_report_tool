@@ -1958,7 +1958,7 @@ class _AiSuggestionDialogState extends State<_AiSuggestionDialog> {
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
     final availableHeight = media.size.height - media.viewInsets.bottom - 180;
-    final contentHeight = availableHeight.clamp(260.0, 520.0);
+    final contentHeight = availableHeight.clamp(320.0, 600.0);
 
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
@@ -1968,15 +1968,25 @@ class _AiSuggestionDialogState extends State<_AiSuggestionDialog> {
         content: SizedBox(
           width: 640,
           height: contentHeight,
-          child: Column(
-            children: [
-              Expanded(
-                child: SingleChildScrollView(
-                  keyboardDismissBehavior:
-                      ScrollViewKeyboardDismissBehavior.onDrag,
-                  child: SelectableText(_suggestion),
+          child: SingleChildScrollView(
+            keyboardDismissBehavior:
+                ScrollViewKeyboardDismissBehavior.onDrag,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // AI 文本区域设最小高度，防止在手机上被下方预设选项挤压到不可见。
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minHeight: contentHeight * 0.4,
+                    maxHeight: contentHeight * 0.6,
+                  ),
+                  child: Scrollbar(
+                    child: SingleChildScrollView(
+                      child: SelectableText(_suggestion),
+                    ),
+                  ),
                 ),
-              ),
               const SizedBox(height: 12),
               Align(
                 alignment: Alignment.centerLeft,
@@ -2012,6 +2022,7 @@ class _AiSuggestionDialogState extends State<_AiSuggestionDialog> {
               ),
             ],
           ),
+        ),
         ),
         actions: [
           TextButton(
