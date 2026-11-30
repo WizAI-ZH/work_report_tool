@@ -237,6 +237,95 @@ a. **接口联调**（100%，完成联调……）
       expect(result.isValid, isFalse);
       expect(result.issues.map((i) => i.code), contains('today_duplicate'));
     });
+
+    test('用户没写进度的恒常性工作，不允许 AI 补 0%', () {
+      final result = validator.validate(
+        report(
+          today: const [
+            AiTaskItem(
+                name: '威智乐园优化',
+                progress: '0%',
+                completed: '继续优化任务开发并收集反馈'),
+          ],
+          tomorrow: const [],
+        ),
+        tomorrowMayBeRestDay: false,
+        todaySource: '威智乐园优化（继续优化任务开发并收集反馈）',
+      );
+      expect(result.isValid, isFalse);
+      expect(
+          result.issues.map((i) => i.code), contains('today_progress_invented'));
+    });
+
+    test('用户没写进度时，留空进度可以通过', () {
+      final result = validator.validate(
+        report(
+          today: const [
+            AiTaskItem(
+                name: '威智乐园优化',
+                progress: '',
+                completed: '继续优化任务开发并收集反馈'),
+          ],
+          tomorrow: const [],
+        ),
+        tomorrowMayBeRestDay: false,
+        todaySource: '威智乐园优化（继续优化任务开发并收集反馈）',
+        tomorrowSourceEmpty: true,
+      );
+      expect(result.isValid, isTrue, reason: result.feedback);
+    });
+
+    test('用户写了进度时，AI 不能省略', () {
+      final result = validator.validate(
+        report(
+          today: const [
+            AiTaskItem(name: '接口联调', progress: '', completed: '完成主流程'),
+          ],
+          tomorrow: const [],
+        ),
+        tomorrowMayBeRestDay: false,
+        todaySource: '接口联调（65%，完成主流程）',
+      );
+      expect(result.isValid, isFalse);
+      expect(
+          result.issues.map((i) => i.code), contains('today_progress_missing'));
+    });
+
+    test('完成情况与后续内容重复被拒绝', () {
+      final result = validator.validate(
+        report(
+          today: const [
+            AiTaskItem(
+              name: '威智乐园优化',
+              progress: '',
+              completed: '继续进行目前定下的优化任务开发',
+              planned: '继续进行目前定下的优化任务开发',
+            ),
+          ],
+          tomorrow: const [],
+        ),
+        tomorrowMayBeRestDay: false,
+      );
+      expect(result.isValid, isFalse);
+      expect(
+          result.issues.map((i) => i.code), contains('detail_duplicate'));
+    });
+
+    test('sanitize 去掉重复内容，保证不会原样呈现', () {
+      final sanitized = ReportValidator.sanitize(const AiGeneratedReport(
+        todayTasks: [
+          AiTaskItem(
+            name: '威智乐园优化',
+            progress: '',
+            completed: '继续进行目前定下的优化任务开发，并持续收集反馈进行更新。'
+                '，继续进行目前定下的优化任务开发，并持续收集反馈进行更新。',
+          ),
+        ],
+        tomorrowTasks: [],
+      ));
+      final line = sanitized.todayTasks.single.toLine();
+      expect(line, '威智乐园优化（继续进行目前定下的优化任务开发，并持续收集反馈进行更新。）');
+    });
   });
 
   group('AiService.generateStructured', () {
@@ -459,6 +548,68 @@ a. **接口联调**（100%，完成联调……）
       expect(outcome.fromLocalFallback, isTrue);
       expect(outcome.attempts, 0);
       expect(outcome.report.todayTasks.single.progress, '65%');
+    });
+
+    test('AI 补进度并重复句子时，带着问题重试并输出干净结果', () async {
+      var calls = 0;
+      final prompts = <String>[];
+      final ai = AiService(
+        client: MockClient((request) async {
+          calls += 1;
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          final messages = body['messages'] as List;
+          prompts.add((messages.last as Map)['content'] as String);
+          const duplicated = '继续进行目前定下的优化任务开发，并持续收集反馈进行更新。';
+          final content = calls == 1
+              ? jsonEncode({
+                  'today': [
+                    {
+                      'name': '威智乐园优化',
+                      'progress': '0%',
+                      'completed': duplicated,
+                      'planned': duplicated,
+                    }
+                  ],
+                  'tomorrow': [],
+                })
+              : jsonEncode({
+                  'today': [
+                    {
+                      'name': '威智乐园优化',
+                      'progress': '',
+                      'completed': duplicated,
+                    }
+                  ],
+                  'tomorrow': [],
+                });
+          return http.Response(
+            jsonEncode({
+              'choices': [
+                {
+                  'message': {'content': content},
+                },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }),
+      );
+
+      final outcome = await ai.generateStructured(
+        config: config,
+        todayContent: '威智乐园优化（继续进行目前定下的优化任务开发，并持续收集反馈进行更新。）',
+        tomorrowContent: '',
+        reportDate: '2026-11-30',
+        tomorrowMayBeRestDay: false,
+      );
+
+      expect(calls, 2);
+      expect(outcome.unresolvedIssues, isEmpty);
+      final task = outcome.report.todayTasks.single;
+      expect(task.progress, isEmpty);
+      expect(task.planned, isEmpty);
+      expect(prompts.last, contains('没有写进度'));
     });
   });
 }

@@ -276,6 +276,11 @@ class AiReportParser {
       if (withoutBullet.isEmpty) {
         continue;
       }
+      // 用户在输入框里贴了整段汇报（含小节标题）时，标题行不能当成任务。
+      if (RegExp(r'^(今日工作完成情况|明日工作计划)[：:]?$')
+          .hasMatch(withoutBullet)) {
+        continue;
+      }
       if (isTomorrow && _looksLikeRest(withoutBullet)) {
         continue;
       }

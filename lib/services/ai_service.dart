@@ -300,11 +300,11 @@ $tomorrowContent
 
     if (config.apiKey.trim().isEmpty) {
       return AiGenerationOutcome(
-        report: _localStructured(
+        report: ReportValidator.sanitize(_localStructured(
           today,
           tomorrow,
           tomorrowMayBeRestDay: tomorrowMayBeRestDay,
-        ),
+        )),
         fromLocalFallback: true,
         attempts: 0,
         unresolvedIssues: const ['未配置 API Key，已使用本地整理结果，请补充进度与细节'],
@@ -409,10 +409,11 @@ $tomorrowContent
         tomorrowMayBeRestDay: tomorrowMayBeRestDay,
         todaySourceEmpty: today.isEmpty,
         tomorrowSourceEmpty: tomorrow.isEmpty,
+        todaySource: today,
       );
       if (validation.isValid) {
         return AiGenerationOutcome(
-          report: parsed.report!,
+          report: ReportValidator.sanitize(parsed.report!),
           fromLocalFallback: parsed.fromTextFallback,
           attempts: attempts,
           unresolvedIssues: const [],
@@ -425,11 +426,11 @@ $tomorrowContent
     }
 
     return AiGenerationOutcome(
-      report: _localStructured(
+      report: ReportValidator.sanitize(_localStructured(
         today,
         tomorrow,
         tomorrowMayBeRestDay: tomorrowMayBeRestDay,
-      ),
+      )),
       fromLocalFallback: true,
       attempts: attempts,
       unresolvedIssues: lastIssues.map((issue) => issue.message).toList(),
@@ -457,10 +458,11 @@ $tomorrowContent
         .where((task) => !ReportValidator.isPlaceholder(task.name))
         .map((task) => AiTaskItem(
               name: task.name,
+              // 用户原文没写百分比就不补进度，恒常性工作本来就无进度可言。
               progress: ReportValidator.todayProgressPattern
                       .hasMatch(task.progress.trim())
                   ? task.progress
-                  : '0%',
+                  : '',
               completed: task.completed.trim().isEmpty ? '进行中' : task.completed,
               planned: task.planned,
             ))
@@ -521,7 +523,8 @@ $tomorrowContent
     buffer.writeln('输出 JSON 结构（严格按此 key，不要加别的字段）：');
     buffer.writeln('''{
   "today": [
-    {"name": "任务名", "progress": "65%", "completed": "今天完成的工作", "planned": "后续预计完成的工作"}
+    {"name": "任务名", "progress": "65%", "completed": "今天完成的工作", "planned": "后续预计完成的工作"},
+    {"name": "恒常性工作名", "progress": "", "completed": "今天做的工作"}
   ],
   "tomorrow": [
     {"name": "任务名", "progress": "预计80%", "content": "预计完成的内容"}
@@ -533,10 +536,13 @@ $tomorrowContent
     buffer.writeln('格式硬性规则（违反会被程序拒绝并要求重写）：');
     buffer.writeln('1. "today" 至少一条；每条 name 必须是真实任务名，不能是“无/暂无/未提及”等占位词。');
     buffer.writeln(
-        '2. "today" 的 progress 只能是纯百分比，例如 "65%"、"100%"；严禁出现“预计”。'
-        '日常持续性工作如果没有可量化进度，写 "0%"，不要留空、不要写“持续跟进”。');
+        '2. "today" 的 progress 只有在用户原文对该事项写了百分比时才填，且必须是纯百分比，'
+        '例如 "65%"、"100%"；严禁出现“预计”。'
+        '用户原文没写百分比的事项（恒常性工作、日常持续性工作，如技术支持、日常答疑、持续跟进），'
+        'progress 必须留空字符串 ""，严禁自行补 "0%" 或其他任何数字。');
     buffer.writeln(
-        '3. "today" 的 completed 必填；planned 只在用户原文写了后续/继续/明日/下一步时才填，否则留空字符串。');
+        '3. "today" 的 completed 必填；planned 只在用户原文写了后续/继续/明日/下一步时才填，否则留空字符串。'
+        'completed 和 planned 不能是同一句话或近义重复：用户原句只有一段描述时，只写进 completed，planned 留空。');
     buffer.writeln(
         '4. "tomorrow" 的项目性工作 progress 写成 "预计80%" 形式，且不得低于该任务今日进度；'
         '日常持续性工作（如技术支持、持续跟进）progress 留空，content 写预计完成内容。');

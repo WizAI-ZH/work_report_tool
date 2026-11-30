@@ -1,4 +1,5 @@
 import '../models/report_models.dart';
+import 'ai_report_parser.dart';
 
 /// 一条校验问题。[message] 会原样回灌给 AI 作为重生成指令，
 /// 因此必须写成可执行的修正要求。
@@ -91,14 +92,129 @@ class ReportValidator {
   /// 公开给本地兜底逻辑复用：判断任务名是不是“无/暂无”这类占位内容。
   static bool isPlaceholder(String value) => _isPlaceholder(value);
 
+  /// 只保留中日韩字符、字母和数字，用于判断两段描述是不是同一句话。
+  static String _normalizeDetail(String value) {
+    return value.replaceAll(RegExp(r'[^\u4e00-\u9fa5a-zA-Z0-9]'), '').toLowerCase();
+  }
+
+  /// 判断「完成情况」与「后续内容」是否重复。
+  /// AI 常见毛病是把同一句话同时塞进这两个字段，渲染成“（0%，X。，X。）”。
+  static bool isDuplicateDetail(String left, String right) {
+    final a = _normalizeDetail(left);
+    final b = _normalizeDetail(right);
+    if (a.isEmpty || b.isEmpty) {
+      return false;
+    }
+    if (a == b) {
+      return true;
+    }
+    final shorter = a.length <= b.length ? a : b;
+    final longer = a.length <= b.length ? b : a;
+    if (shorter.length < 6) {
+      return false;
+    }
+    // 一方几乎完整包含另一方（覆盖八成以上）也视为重复。
+    return longer.contains(shorter) && shorter.length * 10 >= longer.length * 8;
+  }
+
+  /// 去掉同一字段里连续重复的分句，例如“X。，X。”。
+  static String _collapseRepeatedSegments(String text) {
+    final segments = text.split('，');
+    final kept = <String>[];
+    final seen = <String>{};
+    for (final segment in segments) {
+      final key = _normalizeDetail(segment);
+      if (key.isEmpty) {
+        continue;
+      }
+      if (!seen.add(key)) {
+        continue;
+      }
+      kept.add(segment.trim());
+    }
+    return kept.join('，');
+  }
+
+  /// 兜底清洗：即使 AI 反复写出重复内容，也不会原样呈现给用户。
+  static AiGeneratedReport sanitize(AiGeneratedReport report) {
+    List<AiTaskItem> clean(List<AiTaskItem> tasks) {
+      return [
+        for (final task in tasks)
+          () {
+            final completed = _collapseRepeatedSegments(task.completed);
+            var planned = _collapseRepeatedSegments(task.planned);
+            if (isDuplicateDetail(completed, planned)) {
+              planned = '';
+            }
+            if (completed == task.completed && planned == task.planned) {
+              return task;
+            }
+            return AiTaskItem(
+              name: task.name,
+              progress: task.progress,
+              completed: completed,
+              planned: planned,
+            );
+          }(),
+      ];
+    }
+
+    return AiGeneratedReport(
+      todayTasks: clean(report.todayTasks),
+      tomorrowTasks: clean(report.tomorrowTasks),
+      tomorrowIsRest: report.tomorrowIsRest,
+    );
+  }
+
+  /// 从用户今日原文里建立「任务名 → 是否写了百分比」索引，
+  /// 用来判断 AI 有没有凭空补进度，或者把用户写的进度吃掉。
+  static List<({String name, int? percent})> _sourceProgressIndex(String source) {
+    if (source.trim().isEmpty) {
+      return const [];
+    }
+    return [
+      for (final task in AiReportParser().parseTaskLines(source, isTomorrow: false))
+        if (!_isPlaceholder(task.name))
+          (name: normalizeName(task.name), percent: parsePercent(task.progress)),
+    ];
+  }
+
+  /// 在原文索引里找对应任务；找不到返回 null（不做任何进度判断，避免误杀）。
+  static ({bool found, int? percent})? _lookupSource(
+    String name,
+    List<({String name, int? percent})> index,
+  ) {
+    final key = normalizeName(name);
+    if (key.isEmpty) {
+      return null;
+    }
+    for (final entry in index) {
+      if (entry.name == key) {
+        return (found: true, percent: entry.percent);
+      }
+    }
+    for (final entry in index) {
+      if (entry.name.isEmpty) {
+        continue;
+      }
+      if (entry.name.contains(key) || key.contains(entry.name)) {
+        return (found: true, percent: entry.percent);
+      }
+    }
+    return null;
+  }
+
   /// 校验 AI 结构化输出是否满足默认汇报格式。
+  /// [todaySource] 为用户今日原文，用于判断进度是不是 AI 自行补的。
   ReportValidationResult validate(
     AiGeneratedReport report, {
     required bool tomorrowMayBeRestDay,
     bool todaySourceEmpty = false,
     bool tomorrowSourceEmpty = false,
+    String todaySource = '',
   }) {
     final issues = <ReportValidationIssue>[];
+    final sourceIndex = _sourceProgressIndex(todaySource);
 
     if (todaySourceEmpty && report.todayTasks.isEmpty) {
       // 用户今日没有任何输入、AI 也没产出，不算错误，交给上层提示。
@@ -148,18 +264,49 @@ class ReportValidator {
         ));
       }
 
-      if (!todayProgressPattern.hasMatch(task.progress.trim())) {
+      final progress = task.progress.trim();
+      if (progress.isEmpty) {
+        // 恒常性、日常持续性工作可以不写进度；但如果用户原文写了百分比，不能丢。
+        final source = _lookupSource(task.name, sourceIndex);
+        if (source != null && source.percent != null) {
+          issues.add(ReportValidationIssue(
+            'today_progress_missing',
+            '$label 在用户原文里写了 ${source.percent}% 的进度，不能省略，'
+                'progress 必须填 "${source.percent}%"。',
+          ));
+        }
+      } else if (!todayProgressPattern.hasMatch(progress)) {
         issues.add(ReportValidationIssue(
           'today_progress_format',
-          '$label 的进度“${task.progress}”格式不合法。今日进度只能是纯百分比，'
+          '$label 的进度“${task.progress}”格式不合法。今日进度只能留空或写纯百分比，'
               '例如 65%、100%，禁止出现“预计”“约”“左右”。',
         ));
+      } else {
+        // 用户原文没有写百分比的事项（恒常性/日常持续类工作），不允许 AI 自己补。
+        final source = _lookupSource(task.name, sourceIndex);
+        if (source != null && source.percent == null) {
+          issues.add(ReportValidationIssue(
+            'today_progress_invented',
+            '$label 在用户原文里没有写进度，不得自行补成“$progress”。'
+                '恒常性、日常持续性工作请把 progress 留空字符串，'
+                '写成“任务名（完成情况）”即可，严禁补 0% 或其他数字。',
+          ));
+        }
       }
 
       if (task.completed.trim().isEmpty) {
         issues.add(ReportValidationIssue(
           'today_completed_empty',
-          '$label 缺少今日完成情况，括号内必须是“进度，完成情况”。',
+          '$label 缺少今日完成情况，括号内必须有实际完成内容。',
+        ));
+      }
+
+      if (isDuplicateDetail(task.completed, task.planned)) {
+        issues.add(ReportValidationIssue(
+          'detail_duplicate',
+          '$label 的“今日完成情况”和“后续内容”是同一句话，属于重复。'
+              '请把后续内容改写成明天或之后具体要做什么；'
+              '用户原文没有后续内容时，planned 必须留空字符串。',
         ));
       }
 
@@ -242,6 +389,13 @@ class ReportValidator {
         issues.add(ReportValidationIssue(
           'tomorrow_content_empty',
           '$label 缺少预计完成内容，括号内必须有内容。',
+        ));
+      }
+
+      if (isDuplicateDetail(task.completed, task.planned)) {
+        issues.add(ReportValidationIssue(
+          'tomorrow_detail_duplicate',
+          '$label 的预计完成内容和附加说明重复了，请合并成一句。',
         ));
       }
 
