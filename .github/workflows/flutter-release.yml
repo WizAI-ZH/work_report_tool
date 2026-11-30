@@ -32,6 +32,11 @@ jobs:
           # 固定 SDK 版本，避免 stable 频道升级带来的 analyze 规则漂移
           # （Flutter 3.50 起 material.dart 被标记为 deprecated，会让 CI 失败）。
           flutter-version: '3.41.9'
+      # ubuntu-latest 默认 JDK 已升到 25，Gradle 8.14 不支持，必须显式锁 17。
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
       - run: flutter create --project-name work_report_generator --platforms=android .
       - name: Enable Android network permission
         run: |

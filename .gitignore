@@ -11,3 +11,5 @@
 /.flutter-plugins
 /.flutter-plugins-dependencies
 .packages
+/android/.kotlin/
+__pycache__/
