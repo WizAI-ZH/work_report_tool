@@ -13,7 +13,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          # 固定 SDK 版本，避免 stable 频道升级带来的 analyze 规则漂移
+          # （Flutter 3.50 起 material.dart 被标记为 deprecated，会让 CI 失败）。
+          flutter-version: '3.41.9'
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter test
@@ -27,7 +29,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          # 固定 SDK 版本，避免 stable 频道升级带来的 analyze 规则漂移
+          # （Flutter 3.50 起 material.dart 被标记为 deprecated，会让 CI 失败）。
+          flutter-version: '3.41.9'
       - run: flutter create --project-name work_report_generator --platforms=android .
       - name: Enable Android network permission
         run: |
@@ -59,7 +63,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          # 固定 SDK 版本，避免 stable 频道升级带来的 analyze 规则漂移
+          # （Flutter 3.50 起 material.dart 被标记为 deprecated，会让 CI 失败）。
+          flutter-version: '3.41.9'
       - run: flutter create --project-name work_report_generator --platforms=windows .
       - run: flutter pub get
       - run: flutter build windows --release
@@ -103,7 +109,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          # 固定 SDK 版本，避免 stable 频道升级带来的 analyze 规则漂移
+          # （Flutter 3.50 起 material.dart 被标记为 deprecated，会让 CI 失败）。
+          flutter-version: '3.41.9'
       - run: flutter create --project-name work_report_generator --platforms=macos .
       - name: Enable macOS network entitlement
         run: |

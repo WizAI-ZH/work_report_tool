@@ -331,7 +331,7 @@ class _HomePageState extends State<HomePage> {
     if (allowAutoSend &&
         _sendConfig.archiveEnabled &&
         _sendConfig.autoSendAfterArchive) {
-      await _sendToWechat();
+      await _deliverReport(record.report, archivePath: archivePath);
     }
     return archivePath;
   }
@@ -379,7 +379,12 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _sendToWechat() async {
     final archivePath = await _generateReport(allowAutoSend: false);
-    final report = _outputController.text.trim();
+    await _deliverReport(_outputController.text.trim(), archivePath: archivePath);
+  }
+
+  /// 把已经生成好的汇报送出去：复制 → 归档提示 → 自动发送 / 手动回退。
+  /// 与 [_generateReport] 分离，避免"归档后自动发送"时重复生成一次。
+  Future<void> _deliverReport(String report, {String? archivePath}) async {
     if (report.isEmpty) {
       _showSnack('汇报内容为空，无法发送');
       return;
