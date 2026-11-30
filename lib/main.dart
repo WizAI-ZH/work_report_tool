@@ -13,18 +13,27 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'models/report_models.dart';
 import 'services/ai_service.dart';
+import 'services/archive_service.dart';
+import 'services/export_service.dart';
+import 'services/goal_service.dart';
+import 'services/keyboard_injector.dart';
 import 'services/report_service.dart';
 import 'services/storage_service.dart';
+import 'services/summary_service.dart';
 import 'services/sync_service.dart';
 import 'services/update_service.dart';
 import 'services/wechat_service.dart';
+import 'ui/goal_page.dart';
+import 'ui/history_page.dart';
+import 'ui/send_settings_page.dart';
+import 'ui/task_board_page.dart';
 
 const _freeApiKeyUrl = 'https://github.com/chatanywhere/GPT_API_free';
 const _appName = '威智工作汇报器';
 // 注意：此版本号必须与 pubspec.yaml 的 version 字段保持一致！
 // 应用内更新检查依赖此值与 GitHub Release 最新 tag 对比，若忘记
 // 同步更新，会导致安装新版本后仍误报"发现新版本"。
-const _appVersion = '1.2.31';
+const _appVersion = '1.3.0';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -95,6 +104,11 @@ class _HomePageState extends State<HomePage> {
   final _wechat = WechatService();
   final _updates = UpdateService();
   final _sync = SyncService();
+  final _goals = GoalService();
+  final _summary = SummaryService();
+  final _archive = ArchiveService();
+  final _export = ExportService();
+  final _injector = KeyboardInjector();
 
   final _userController = TextEditingController();
   final _deptController = TextEditingController();
@@ -107,9 +121,13 @@ class _HomePageState extends State<HomePage> {
   var _aiConfig = AiConfig.defaults;
   var _historyTokens = <String>[];
   var _wechatTarget = '文件传输助手';
+  var _monthlyGoals = <MonthlyGoal>[];
+  var _sendConfig = const SendConfig();
   var _busy = true;
   var _checkingUpdate = false;
   var _draftListenersAttached = false;
+  Timer? _reminderTimer;
+  String? _lastReminderDate;
 
   @override
   void initState() {
@@ -120,6 +138,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    _reminderTimer?.cancel();
     _userController.dispose();
     _deptController.dispose();
     _dateController.dispose();
@@ -139,6 +158,8 @@ class _HomePageState extends State<HomePage> {
       final history = await _storage.loadHistoryTokens();
       final pendingTasks = await _storage.loadPendingTasks();
       final wechatTarget = await _storage.loadWechatTarget();
+      final sendConfig = await _storage.loadSendConfig();
+      final goals = await _goals.loadForMonth(GoalService.monthKey(DateTime.now()));
       for (final item in template) {
         _fieldControllers.putIfAbsent(item.key, () => TextEditingController());
       }
@@ -162,9 +183,12 @@ class _HomePageState extends State<HomePage> {
         _aiConfig = aiConfig;
         _historyTokens = history;
         _wechatTarget = wechatTarget;
+        _sendConfig = sendConfig;
+        _monthlyGoals = goals;
         _busy = false;
       });
       _attachDraftAutosave();
+      _scheduleReminder();
       if (!identical(preparedDraft, draft)) {
         await _saveDraftQuietly();
       }
@@ -247,13 +271,16 @@ class _HomePageState extends State<HomePage> {
     } catch (_) {}
   }
 
-  Future<void> _generateReport({bool copy = false}) async {
+  Future<String?> _generateReport({
+    bool copy = false,
+    bool allowAutoSend = true,
+  }) async {
     final user = _userController.text.trim();
     final department = _deptController.text.trim();
     final date = _dateController.text.trim();
     if (user.isEmpty || department.isEmpty || date.isEmpty) {
       _showSnack('请填写姓名、部门和日期');
-      return;
+      return null;
     }
 
     final lastTomorrow = await _storage.loadLastTomorrow('${user}_$department');
@@ -278,11 +305,35 @@ class _HomePageState extends State<HomePage> {
     if (copy) {
       await Clipboard.setData(ClipboardData(text: record.report));
     }
+
+    // 本地归档：不依赖企微管理员权限的"送达"路径，可指向网盘同步目录。
+    String? archivePath;
+    if (_sendConfig.archiveEnabled) {
+      try {
+        archivePath = await _archive.archive(
+          user: user,
+          department: department,
+          date: date,
+          content: record.report,
+          config: _sendConfig,
+        );
+      } catch (error) {
+        _showSnack('本地归档失败：$error');
+      }
+    }
     if (!mounted) {
-      return;
+      return archivePath;
     }
     setState(() => _historyTokens = history);
-    _showSnack(copy ? '汇报已生成并复制' : '汇报已生成');
+    final archiveNote = archivePath == null ? '' : '，已归档';
+    _showSnack(copy ? '汇报已生成并复制$archiveNote' : '汇报已生成$archiveNote');
+
+    if (allowAutoSend &&
+        _sendConfig.archiveEnabled &&
+        _sendConfig.autoSendAfterArchive) {
+      await _sendToWechat();
+    }
+    return archivePath;
   }
 
   Future<void> _copyOutput() async {
@@ -327,12 +378,13 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _sendToWechat() async {
-    await _generateReport(copy: false);
+    final archivePath = await _generateReport(allowAutoSend: false);
     final report = _outputController.text.trim();
     if (report.isEmpty) {
       _showSnack('汇报内容为空，无法发送');
       return;
     }
+    final archiveNote = archivePath == null ? '' : '（已归档）';
 
     // Android 首次使用需开启无障碍服务，否则无法自动操作企微。
     if (Platform.isAndroid) {
@@ -362,6 +414,38 @@ class _HomePageState extends State<HomePage> {
         _showSnack('开启无障碍权限后，再次点击"发送到企微"即可自动发送');
         return;
       }
+
+      final status = await _wechat.sendToEnterpriseWechatWithStatus(
+        message: report,
+        groupName: _wechatTarget,
+      );
+      switch (status) {
+        case 'sent':
+          _showSnack('已发送到企微“$_wechatTarget”$archiveNote');
+          break;
+        case 'manual':
+          _showSnack('已打开企微并复制汇报内容，请切换到企微粘贴发送$archiveNote');
+          break;
+        case 'no_accessibility':
+          _showSnack('未开启无障碍权限，请在系统设置中开启后重试');
+          break;
+        default:
+          final reason = _explainSendStatus(status);
+          _showSnack('发送失败：$reason（内容已复制到剪贴板，可手动粘贴）');
+      }
+      return;
+    }
+
+    // 桌面端：先复制内容，再按设置决定是否用键盘注入补最后一步。
+    await Clipboard.setData(ClipboardData(text: report));
+    if (_injector.isSupported && _sendConfig.keyboardAutoSend) {
+      final sent = await _injector.autoSend();
+      if (sent) {
+        _showSnack('已唤起企微并自动发送$archiveNote');
+        return;
+      }
+      _showSnack('自动发送没成功（企微窗口未就绪），已复制内容，请手动粘贴发送$archiveNote');
+      return;
     }
 
     final status = await _wechat.sendToEnterpriseWechatWithStatus(
@@ -370,10 +454,10 @@ class _HomePageState extends State<HomePage> {
     );
     switch (status) {
       case 'sent':
-        _showSnack('已发送到企微“$_wechatTarget”');
+        _showSnack('已发送到企微“$_wechatTarget”$archiveNote');
         break;
       case 'manual':
-        _showSnack('已打开企微并复制汇报内容，请切换到企微粘贴发送');
+        _showSnack('已打开企微并复制汇报内容，请切换到企微粘贴发送$archiveNote');
         break;
       case 'no_accessibility':
         _showSnack('未开启无障碍权限，请在系统设置中开启后重试');
@@ -427,6 +511,153 @@ class _HomePageState extends State<HomePage> {
     }
     setState(() => _wechatTarget = result);
     _showSnack('企微发送群已保存');
+  }
+
+  Future<void> _loadMonthlyGoals() async {
+    final date = _selectedReportDate() ?? DateTime.now();
+    final goals = await _goals.loadForDate(date);
+    if (!mounted) {
+      return;
+    }
+    setState(() => _monthlyGoals = goals);
+  }
+
+  List<MonthlySubGoal> _activeSubGoals() => [
+        for (final goal in _monthlyGoals)
+          ...goal.subGoals.where((sub) => !sub.isDone && sub.title.trim().isNotEmpty),
+      ];
+
+  Future<void> _openGoalPage() async {
+    final month = GoalService.monthKey(_selectedReportDate() ?? DateTime.now());
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (context) =>
+            MonthlyGoalPage(service: _goals, initialMonth: month),
+      ),
+    );
+    await _loadMonthlyGoals();
+  }
+
+  Future<void> _openTaskBoard() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (context) => TaskBoardPage(storage: _storage),
+      ),
+    );
+  }
+
+  Future<void> _openHistoryPage() async {
+    final month = GoalService.monthKey(_selectedReportDate() ?? DateTime.now());
+    final record = await Navigator.of(context).push<ReportRecord>(
+      MaterialPageRoute(
+        builder: (context) => HistoryPage(
+          summary: _summary,
+          goals: _goals,
+          exportService: _export,
+          initialMonth: month,
+          keywordSeed: _userController.text.trim(),
+        ),
+      ),
+    );
+    if (record == null || !mounted) {
+      return;
+    }
+    _applyHistoryRecord(record);
+    await _saveDraftQuietly();
+    _showSnack('历史记录已应用到当前编辑');
+  }
+
+  Future<void> _openSendSettings() async {
+    final config = await Navigator.of(context).push<SendConfig>(
+      MaterialPageRoute(
+        builder: (context) => SendSettingsPage(
+          initial: _sendConfig,
+          archive: _archive,
+          injector: _injector,
+        ),
+      ),
+    );
+    if (config == null) {
+      return;
+    }
+    await _storage.saveSendConfig(config);
+    if (!mounted) {
+      return;
+    }
+    setState(() => _sendConfig = config);
+    _scheduleReminder();
+    _showSnack('发送设置已保存');
+  }
+
+  /// 把月度子目标一键带入今日工作，让日报和月度目标对齐。
+  void _appendSubGoal(MonthlySubGoal sub) {
+    final controller = _fieldControllers['today_work'];
+    if (controller == null) {
+      _showSnack('当前模板没有“今日工作完成情况”字段');
+      return;
+    }
+    final title = sub.title.trim();
+    if (title.isEmpty) {
+      return;
+    }
+    if (controller.text.contains(title)) {
+      _showSnack('“$title”已经在今日工作里了');
+      return;
+    }
+    final progress = sub.progress.trim().isEmpty ? '0%' : sub.progress.trim();
+    final line = '$title（$progress，待补充今日进展）';
+    final existing = controller.text.trimRight();
+    controller.text = existing.isEmpty ? line : '$existing\n$line';
+    _saveDraftQuietly();
+    _showSnack('已带入“$title”，记得把进展补完整');
+  }
+
+  /// 每日定时提醒：只提醒一次，且当天已生成汇报就不再打扰。
+  void _scheduleReminder() {
+    _reminderTimer?.cancel();
+    if (!_sendConfig.reminderEnabled) {
+      return;
+    }
+    _reminderTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => _checkReminder(),
+    );
+  }
+
+  Future<void> _checkReminder() async {
+    if (!mounted || !_sendConfig.reminderEnabled) {
+      return;
+    }
+    final now = DateTime.now();
+    final today = DateFormat('yyyy-MM-dd').format(now);
+    if (_lastReminderDate == today) {
+      return;
+    }
+    final parts = _sendConfig.reminderTime.split(':');
+    final hour = int.tryParse(parts.first) ?? 18;
+    final minute = parts.length > 1 ? int.tryParse(parts[1]) ?? 0 : 0;
+    final target = DateTime(now.year, now.month, now.day, hour, minute);
+    if (now.isBefore(target)) {
+      return;
+    }
+    final tokens = await _storage.loadHistoryTokens();
+    _lastReminderDate = today;
+    if (tokens.any((token) => token.contains(today))) {
+      return;
+    }
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: const Text('提醒：今天的汇报还没生成，花一分钟完成它吧'),
+        duration: const Duration(seconds: 12),
+        action: SnackBarAction(
+          label: '立即生成',
+          onPressed: () => _generateReport(),
+        ),
+      ),
+    );
   }
 
   Future<void> _showHistory() async {
@@ -933,6 +1164,8 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     _dateController.text = DateFormat('yyyy-MM-dd').format(picked);
+    // 汇报日期跨月时，子目标也要跟着换月。
+    await _loadMonthlyGoals();
   }
 
   bool _tomorrowMayBeRestDay() {
@@ -988,9 +1221,9 @@ class _HomePageState extends State<HomePage> {
       }
     }
     setState(() => _busy = true);
-    late final String suggestion;
+    late final _SuggestionPayload payload;
     try {
-      suggestion = await _requestAiSuggestion(
+      payload = await _requestAiSuggestion(
         today: today,
         tomorrow: tomorrow,
         tomorrowMayBeRestDay: tomorrowMayBeRestDay,
@@ -1006,7 +1239,7 @@ class _HomePageState extends State<HomePage> {
     final accepted = await showDialog<String>(
       context: context,
       builder: (context) => _AiSuggestionDialog(
-        initialSuggestion: suggestion,
+        initialPayload: payload,
         onRegenerate: (feedback) => _requestAiSuggestion(
           today: today,
           tomorrow: tomorrow,
@@ -1020,19 +1253,35 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<String> _requestAiSuggestion({
+  /// 走结构化生成：AI 输出 JSON → 本地解析 → 格式校验 → 不合格带着问题重试。
+  /// 最终仍不合格时退化为本地整理，并把遗留问题原样告诉用户。
+  Future<_SuggestionPayload> _requestAiSuggestion({
     required String today,
     required String tomorrow,
     required bool tomorrowMayBeRestDay,
     String feedback = '',
-  }) {
-    return _ai.suggest(
+  }) async {
+    final outcome = await _ai.generateStructured(
       config: _aiConfig,
       todayContent: today,
       tomorrowContent: tomorrow,
       reportDate: _dateController.text.trim(),
       tomorrowMayBeRestDay: tomorrowMayBeRestDay,
       userFeedback: feedback,
+      monthlyGoals: _monthlyGoals,
+    );
+    final report = outcome.report;
+    final text = '1、今日工作完成情况：\n${report.todayText()}\n'
+        '\n2、明日工作计划：\n${report.tomorrowText()}';
+    final notice = outcome.fromLocalFallback
+        ? '已使用本地整理结果（AI 重试 ${outcome.attempts} 次仍未通过格式校验）'
+        : outcome.attempts <= 1
+            ? '一次通过格式校验'
+            : '第 ${outcome.attempts} 次生成通过格式校验';
+    return _SuggestionPayload(
+      text: text,
+      issues: outcome.unresolvedIssues,
+      notice: notice,
     );
   }
 
@@ -1227,7 +1476,10 @@ class _HomePageState extends State<HomePage> {
                         Expanded(
                             child: _InputFields(
                                 template: _template,
-                                controllers: _fieldControllers)),
+                                controllers: _fieldControllers,
+                                subGoals: _activeSubGoals(),
+                                onPickSubGoal: _appendSubGoal,
+                                onManageGoals: _openGoalPage)),
                         const SizedBox(width: 16),
                         Expanded(
                             child: _OutputField(controller: _outputController)),
@@ -1235,7 +1487,11 @@ class _HomePageState extends State<HomePage> {
                     )
                   else ...[
                     _InputFields(
-                        template: _template, controllers: _fieldControllers),
+                        template: _template,
+                        controllers: _fieldControllers,
+                        subGoals: _activeSubGoals(),
+                        onPickSubGoal: _appendSubGoal,
+                        onManageGoals: _openGoalPage),
                     const SizedBox(height: 16),
                     _OutputField(controller: _outputController),
                   ],
@@ -1293,17 +1549,84 @@ class _HomePageState extends State<HomePage> {
             icon: const Icon(Icons.forum_outlined),
             label: const Text('企微')),
         TextButton.icon(
-            onPressed: _showSyncTools,
-            icon: const Icon(Icons.sync),
-            label: const Text('同步')),
+            onPressed: _openGoalPage,
+            icon: const Icon(Icons.flag_outlined),
+            label: const Text('目标')),
         TextButton.icon(
-            onPressed: _editTemplate,
-            icon: const Icon(Icons.tune),
-            label: const Text('模板')),
+            onPressed: _openTaskBoard,
+            icon: const Icon(Icons.view_kanban_outlined),
+            label: const Text('看板')),
         TextButton.icon(
-            onPressed: _historyTokens.isEmpty ? null : _showHistory,
-            icon: const Icon(Icons.history),
-            label: const Text('历史')),
+            onPressed: _openHistoryPage,
+            icon: const Icon(Icons.insights_outlined),
+            label: const Text('统计')),
+        PopupMenuButton<_TopBarMenuAction>(
+          tooltip: '更多',
+          onSelected: _handleMenuAction,
+          itemBuilder: (context) => _moreMenuItems(),
+          child: const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Row(
+              children: [
+                Icon(Icons.more_horiz),
+                SizedBox(width: 4),
+                Text('更多'),
+              ],
+            ),
+          ),
+        ),
+      ];
+
+  Future<void> _handleMenuAction(_TopBarMenuAction action) async {
+    switch (action) {
+      case _TopBarMenuAction.ai:
+        await _configureAi();
+      case _TopBarMenuAction.wechat:
+        await _configureWechatTarget();
+      case _TopBarMenuAction.sync:
+        await _showSyncTools();
+      case _TopBarMenuAction.template:
+        await _editTemplate();
+      case _TopBarMenuAction.history:
+        await _showHistory();
+      case _TopBarMenuAction.goals:
+        await _openGoalPage();
+      case _TopBarMenuAction.board:
+        await _openTaskBoard();
+      case _TopBarMenuAction.stats:
+        await _openHistoryPage();
+      case _TopBarMenuAction.sendSettings:
+        await _openSendSettings();
+    }
+  }
+
+  /// 弹层菜单项统一用 Row 而不是 ListTile：
+  /// ListTile 即使 onTap 为空也会吞掉点击，导致 PopupMenuItem 收不到选择事件。
+  PopupMenuItem<_TopBarMenuAction> _menuItem(
+    _TopBarMenuAction value,
+    IconData icon,
+    String label, {
+    bool enabled = true,
+  }) {
+    return PopupMenuItem<_TopBarMenuAction>(
+      value: value,
+      enabled: enabled,
+      child: Row(
+        children: [
+          Icon(icon, size: 20),
+          const SizedBox(width: 12),
+          Text(label),
+        ],
+      ),
+    );
+  }
+
+  List<PopupMenuEntry<_TopBarMenuAction>> _moreMenuItems() => [
+        _menuItem(_TopBarMenuAction.sync, Icons.sync, '同步'),
+        _menuItem(_TopBarMenuAction.template, Icons.tune, '模板'),
+        _menuItem(_TopBarMenuAction.history, Icons.history, '历史',
+            enabled: _historyTokens.isNotEmpty),
+        _menuItem(_TopBarMenuAction.sendSettings, Icons.send_outlined, '发送设置'),
       ];
 
   Widget _compactTitleBar() => Row(
@@ -1366,67 +1689,40 @@ class _HomePageState extends State<HomePage> {
         Offset.zero & overlay.size,
       ),
       items: [
-        const PopupMenuItem(
-          value: _TopBarMenuAction.ai,
-          child: ListTile(
-            leading: Icon(Icons.settings_suggest_outlined),
-            title: Text('AI'),
-            contentPadding: EdgeInsets.zero,
-          ),
-        ),
-        const PopupMenuItem(
-          value: _TopBarMenuAction.wechat,
-          child: ListTile(
-            leading: Icon(Icons.forum_outlined),
-            title: Text('企微'),
-            contentPadding: EdgeInsets.zero,
-          ),
-        ),
-        const PopupMenuItem(
-          value: _TopBarMenuAction.sync,
-          child: ListTile(
-            leading: Icon(Icons.sync),
-            title: Text('同步'),
-            contentPadding: EdgeInsets.zero,
-          ),
-        ),
-        const PopupMenuItem(
-          value: _TopBarMenuAction.template,
-          child: ListTile(
-            leading: Icon(Icons.tune),
-            title: Text('模板'),
-            contentPadding: EdgeInsets.zero,
-          ),
-        ),
-        PopupMenuItem(
-          value: _TopBarMenuAction.history,
-          enabled: _historyTokens.isNotEmpty,
-          child: const ListTile(
-            leading: Icon(Icons.history),
-            title: Text('历史'),
-            contentPadding: EdgeInsets.zero,
-          ),
-        ),
+        _menuItem(
+            _TopBarMenuAction.ai, Icons.settings_suggest_outlined, 'AI'),
+        _menuItem(_TopBarMenuAction.wechat, Icons.forum_outlined, '企微'),
+        _menuItem(_TopBarMenuAction.goals, Icons.flag_outlined, '月度目标'),
+        _menuItem(
+            _TopBarMenuAction.board, Icons.view_kanban_outlined, '任务看板'),
+        _menuItem(
+            _TopBarMenuAction.stats, Icons.insights_outlined, '历史与统计'),
+        _menuItem(_TopBarMenuAction.sync, Icons.sync, '同步'),
+        _menuItem(_TopBarMenuAction.template, Icons.tune, '模板'),
+        _menuItem(_TopBarMenuAction.history, Icons.history, '历史',
+            enabled: _historyTokens.isNotEmpty),
+        _menuItem(
+            _TopBarMenuAction.sendSettings, Icons.send_outlined, '发送设置'),
       ],
     );
-    switch (selected) {
-      case _TopBarMenuAction.ai:
-        _configureAi();
-      case _TopBarMenuAction.wechat:
-        _configureWechatTarget();
-      case _TopBarMenuAction.sync:
-        _showSyncTools();
-      case _TopBarMenuAction.template:
-        _editTemplate();
-      case _TopBarMenuAction.history:
-        _showHistory();
-      case null:
-        break;
+    if (selected == null) {
+      return;
     }
+    await _handleMenuAction(selected);
   }
 }
 
-enum _TopBarMenuAction { ai, wechat, sync, template, history }
+enum _TopBarMenuAction {
+  ai,
+  wechat,
+  sync,
+  template,
+  history,
+  goals,
+  board,
+  stats,
+  sendSettings,
+}
 
 class _UpdateInstallProgress {
   const _UpdateInstallProgress(this.progress, this.message);
@@ -1887,21 +2183,38 @@ class _AiConfigDialogState extends State<_AiConfigDialog> {
   }
 }
 
+/// AI 建议的一次结果：正文 + 格式校验遗留问题。
+class _SuggestionPayload {
+  const _SuggestionPayload({
+    required this.text,
+    this.issues = const [],
+    this.notice = '',
+  });
+
+  final String text;
+
+  /// 格式校验未通过的问题（为空表示完全合规）。
+  final List<String> issues;
+
+  /// 生成过程的说明，例如重试了几次、是否退回本地整理。
+  final String notice;
+}
+
 class _AiSuggestionDialog extends StatefulWidget {
   const _AiSuggestionDialog({
-    required this.initialSuggestion,
+    required this.initialPayload,
     required this.onRegenerate,
   });
 
-  final String initialSuggestion;
-  final Future<String> Function(String feedback) onRegenerate;
+  final _SuggestionPayload initialPayload;
+  final Future<_SuggestionPayload> Function(String feedback) onRegenerate;
 
   @override
   State<_AiSuggestionDialog> createState() => _AiSuggestionDialogState();
 }
 
 class _AiSuggestionDialogState extends State<_AiSuggestionDialog> {
-  late String _suggestion;
+  late _SuggestionPayload _payload;
   final _feedbackController = TextEditingController();
   var _regenerating = false;
 
@@ -1924,7 +2237,7 @@ class _AiSuggestionDialogState extends State<_AiSuggestionDialog> {
   @override
   void initState() {
     super.initState();
-    _suggestion = widget.initialSuggestion;
+    _payload = widget.initialPayload;
   }
 
   @override
@@ -1941,7 +2254,7 @@ class _AiSuggestionDialogState extends State<_AiSuggestionDialog> {
       if (!mounted) {
         return;
       }
-      setState(() => _suggestion = next);
+      setState(() => _payload = next);
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -1983,10 +2296,64 @@ class _AiSuggestionDialogState extends State<_AiSuggestionDialog> {
                   ),
                   child: Scrollbar(
                     child: SingleChildScrollView(
-                      child: SelectableText(_suggestion),
+                      child: SelectableText(_payload.text),
                     ),
                   ),
                 ),
+                if (_payload.notice.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Icon(Icons.fact_check_outlined,
+                          size: 16, color: Colors.grey[700]),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          _payload.notice,
+                          style: TextStyle(
+                              fontSize: 12, color: Colors.grey[700]),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                if (_payload.issues.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xfffff4e5),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: const Color(0xffffd8a8)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Row(
+                          children: [
+                            Icon(Icons.warning_amber_rounded,
+                                size: 16, color: Color(0xffb45309)),
+                            SizedBox(width: 6),
+                            Text('格式检查未完全通过，应用前请手工确认',
+                                style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xffb45309))),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        for (final issue in _payload.issues.take(5))
+                          Padding(
+                            padding: const EdgeInsets.only(top: 2),
+                            child: Text('· $issue',
+                                style: const TextStyle(
+                                    fontSize: 12, color: Color(0xff7c2d12))),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
               const SizedBox(height: 12),
               Align(
                 alignment: Alignment.centerLeft,
@@ -2042,7 +2409,7 @@ class _AiSuggestionDialogState extends State<_AiSuggestionDialog> {
           FilledButton(
             onPressed: _regenerating
                 ? null
-                : () => Navigator.pop(context, _suggestion),
+                : () => Navigator.pop(context, _payload.text),
             child: const Text('应用建议'),
           ),
         ],
@@ -2105,10 +2472,21 @@ class _HeaderFields extends StatelessWidget {
 }
 
 class _InputFields extends StatefulWidget {
-  const _InputFields({required this.template, required this.controllers});
+  const _InputFields({
+    required this.template,
+    required this.controllers,
+    this.subGoals = const [],
+    this.onPickSubGoal,
+    this.onManageGoals,
+  });
 
   final List<ReportTemplateItem> template;
   final Map<String, TextEditingController> controllers;
+
+  /// 当月的未完成子目标，点击即带入今日工作。
+  final List<MonthlySubGoal> subGoals;
+  final ValueChanged<MonthlySubGoal>? onPickSubGoal;
+  final VoidCallback? onManageGoals;
 
   @override
   State<_InputFields> createState() => _InputFieldsState();
@@ -2116,6 +2494,67 @@ class _InputFields extends StatefulWidget {
 
 class _InputFieldsState extends State<_InputFields> {
   var _templateMode = false;
+  final _picked = <String>{};
+
+  void _pick(MonthlySubGoal sub) {
+    widget.onPickSubGoal?.call(sub);
+    setState(() => _picked.add(sub.id));
+  }
+
+  Widget _subGoalSection(BuildContext context) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text('本月子目标', style: theme.textTheme.titleSmall),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '点击可带入今日工作',
+                style: TextStyle(fontSize: 12, color: theme.hintColor),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: widget.onManageGoals,
+              icon: const Icon(Icons.flag_outlined, size: 18),
+              label: const Text('管理'),
+            ),
+          ],
+        ),
+        if (widget.subGoals.isEmpty)
+          Text(
+            '还没有月度目标。先点“管理”定下本月目标，日报就能从子目标展开。',
+            style: TextStyle(fontSize: 12, color: theme.hintColor),
+          )
+        else
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final sub in widget.subGoals)
+                ActionChip(
+                  avatar: Icon(
+                    Icons.playlist_add,
+                    size: 16,
+                    color: _picked.contains(sub.id)
+                        ? theme.colorScheme.primary
+                        : null,
+                  ),
+                  label: Text(
+                    sub.progress.trim().isEmpty
+                        ? sub.title
+                        : '${sub.title} · ${sub.progress}',
+                  ),
+                  onPressed: () => _pick(sub),
+                ),
+            ],
+          ),
+        const SizedBox(height: 12),
+      ],
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2141,6 +2580,8 @@ class _InputFieldsState extends State<_InputFields> {
           ],
         ),
         const SizedBox(height: 8),
+        if (widget.subGoals.isNotEmpty || widget.onManageGoals != null)
+          _subGoalSection(context),
         for (final item in widget.template) ...[
           if (_templateMode)
             _TemplateFieldEditor(

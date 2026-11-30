@@ -172,6 +172,62 @@ class StorageService {
     _writeJson('report_config', config);
   }
 
+  Future<SendConfig> loadSendConfig() async {
+    final decoded = _readJson('send_config');
+    if (decoded is Map) {
+      return SendConfig.fromJson(decoded.cast<String, dynamic>());
+    }
+    return const SendConfig();
+  }
+
+  Future<void> saveSendConfig(SendConfig config) async {
+    _writeJson('send_config', config.toJson());
+  }
+
+  Future<List<MonthlyGoal>> loadMonthlyGoals() async {
+    final decoded = _readJson('monthly_goals');
+    final rawGoals = decoded is Map ? decoded['goals'] : decoded;
+    if (rawGoals is List) {
+      return rawGoals
+          .whereType<Map>()
+          .map((item) => MonthlyGoal.fromJson(item.cast<String, dynamic>()))
+          .where((goal) => goal.title.trim().isNotEmpty)
+          .toList();
+    }
+    return const [];
+  }
+
+  Future<void> saveMonthlyGoals(List<MonthlyGoal> goals) async {
+    _writeJson('monthly_goals', {
+      'goals': goals.map((goal) => goal.toJson()).toList(),
+    });
+  }
+
+  Future<void> upsertTask(TaskItem task) async {
+    final document = _readTaskDocument();
+    final tasks = await loadTasks();
+    final index = tasks.indexWhere((item) => item.id == task.id);
+    if (index >= 0) {
+      tasks[index] = task;
+    } else {
+      tasks.add(task);
+    }
+    _writeJson('task_tracker', {
+      'tasks': tasks.map((item) => item.toJson()).toList(),
+      'completed': document['completed'] is List ? document['completed'] : [],
+    });
+  }
+
+  Future<void> deleteTask(String id) async {
+    final document = _readTaskDocument();
+    final tasks = await loadTasks();
+    tasks.removeWhere((task) => task.id == id);
+    _writeJson('task_tracker', {
+      'tasks': tasks.map((item) => item.toJson()).toList(),
+      'completed': document['completed'] is List ? document['completed'] : [],
+    });
+  }
+
   Map<String, dynamic> _readReportConfig() {
     final decoded = _readJson('report_config');
     if (decoded is Map) {

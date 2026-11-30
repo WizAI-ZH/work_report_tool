@@ -238,6 +238,81 @@ class StorageService {
         .writeAsString(const JsonEncoder.withIndent('  ').convert(config));
   }
 
+  Future<SendConfig> loadSendConfig() async {
+    final file = await _file('send_config.json');
+    if (!await file.exists()) {
+      return const SendConfig();
+    }
+    try {
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is Map) {
+        return SendConfig.fromJson(decoded.cast<String, dynamic>());
+      }
+    } catch (_) {}
+    return const SendConfig();
+  }
+
+  Future<void> saveSendConfig(SendConfig config) async {
+    final file = await _file('send_config.json');
+    await file.writeAsString(
+        const JsonEncoder.withIndent('  ').convert(config.toJson()));
+  }
+
+  Future<List<MonthlyGoal>> loadMonthlyGoals() async {
+    final file = await _file('monthly_goals.json');
+    if (!await file.exists()) {
+      return const [];
+    }
+    try {
+      final decoded = jsonDecode(await file.readAsString());
+      final rawGoals = decoded is Map ? decoded['goals'] : decoded;
+      if (rawGoals is List) {
+        return rawGoals
+            .whereType<Map>()
+            .map((item) => MonthlyGoal.fromJson(item.cast<String, dynamic>()))
+            .where((goal) => goal.title.trim().isNotEmpty)
+            .toList();
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  Future<void> saveMonthlyGoals(List<MonthlyGoal> goals) async {
+    final file = await _file('monthly_goals.json');
+    await file.writeAsString(
+      const JsonEncoder.withIndent('  ').convert({
+        'goals': goals.map((goal) => goal.toJson()).toList(),
+      }),
+    );
+  }
+
+  Future<void> upsertTask(TaskItem task) async {
+    final document = await _loadTaskDocument();
+    final tasks = await loadTasks();
+    final index = tasks.indexWhere((item) => item.id == task.id);
+    if (index >= 0) {
+      tasks[index] = task;
+    } else {
+      tasks.add(task);
+    }
+    final file = await _file('task_tracker.json');
+    await file.writeAsString(const JsonEncoder.withIndent('  ').convert({
+      'tasks': tasks.map((item) => item.toJson()).toList(),
+      'completed': document['completed'] is List ? document['completed'] : [],
+    }));
+  }
+
+  Future<void> deleteTask(String id) async {
+    final document = await _loadTaskDocument();
+    final tasks = await loadTasks();
+    tasks.removeWhere((task) => task.id == id);
+    final file = await _file('task_tracker.json');
+    await file.writeAsString(const JsonEncoder.withIndent('  ').convert({
+      'tasks': tasks.map((item) => item.toJson()).toList(),
+      'completed': document['completed'] is List ? document['completed'] : [],
+    }));
+  }
+
   Future<Map<String, dynamic>> _loadReportConfig() async {
     final file = await _file('report_config.json');
     if (!await file.exists()) {

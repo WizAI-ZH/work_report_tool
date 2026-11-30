@@ -3,15 +3,45 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../models/report_models.dart';
+import 'ai_report_parser.dart';
 import 'report_service.dart';
+import 'report_validator.dart';
+
+/// 结构化生成的结果。[unresolvedIssues] 非空说明最终结果仍有格式问题，
+/// 调用方需要提示用户手工确认。
+class AiGenerationOutcome {
+  const AiGenerationOutcome({
+    required this.report,
+    required this.fromLocalFallback,
+    required this.attempts,
+    required this.unresolvedIssues,
+    required this.rawText,
+  });
+
+  final AiGeneratedReport report;
+  final bool fromLocalFallback;
+  final int attempts;
+  final List<String> unresolvedIssues;
+  final String rawText;
+
+  bool get isClean => unresolvedIssues.isEmpty;
+}
 
 class AiService {
-  AiService({http.Client? client, ReportService? reportService})
-      : _client = client ?? http.Client(),
-        _reportService = reportService ?? ReportService();
+  AiService({
+    http.Client? client,
+    ReportService? reportService,
+    AiReportParser? parser,
+    ReportValidator? validator,
+  })  : _client = client ?? http.Client(),
+        _reportService = reportService ?? ReportService(),
+        _parser = parser ?? AiReportParser(),
+        _validator = validator ?? ReportValidator();
 
   final http.Client _client;
   final ReportService _reportService;
+  final AiReportParser _parser;
+  final ReportValidator _validator;
 
   Future<List<String>> fetchModels(AiConfig config) async {
     final response = await _client.get(
@@ -251,6 +281,295 @@ $tomorrowContent
         .replaceAll(RegExp(r'^```(?:\w+)?\s*'), '')
         .replaceAll(RegExp(r'\s*```$'), '')
         .trim();
+  }
+
+  /// 结构化生成：要求 AI 输出 JSON，本地解析 + 校验，不通过把问题回灌重试。
+  /// 所有尝试失败后退化为本地整理（保证用户永远拿得到可编辑内容）。
+  Future<AiGenerationOutcome> generateStructured({
+    required AiConfig config,
+    required String todayContent,
+    required String tomorrowContent,
+    required String reportDate,
+    required bool tomorrowMayBeRestDay,
+    String userFeedback = '',
+    List<MonthlyGoal> monthlyGoals = const [],
+    int maxAttempts = 3,
+  }) async {
+    final today = todayContent.trim();
+    final tomorrow = tomorrowContent.trim();
+
+    if (config.apiKey.trim().isEmpty) {
+      return AiGenerationOutcome(
+        report: _localStructured(
+          today,
+          tomorrow,
+          tomorrowMayBeRestDay: tomorrowMayBeRestDay,
+        ),
+        fromLocalFallback: true,
+        attempts: 0,
+        unresolvedIssues: const ['未配置 API Key，已使用本地整理结果，请补充进度与细节'],
+        rawText: '',
+      );
+    }
+
+    var feedback = userFeedback.trim();
+    var jsonMode = true;
+    var attempts = 0;
+    var lastRaw = '';
+    var lastIssues = <ReportValidationIssue>[];
+
+    while (attempts < maxAttempts) {
+      attempts += 1;
+      final prompt = _buildStructuredPrompt(
+        todayContent: today,
+        tomorrowContent: tomorrow,
+        reportDate: reportDate,
+        tomorrowMayBeRestDay: tomorrowMayBeRestDay,
+        monthlyGoals: monthlyGoals,
+        extraFeedback: feedback,
+      );
+
+      http.Response response;
+      try {
+        response = await _client.post(
+          Uri.parse(config.apiUrl),
+          headers: _headers(config),
+          body: jsonEncode({
+            'model': config.model,
+            'messages': [
+              {
+                'role': 'system',
+                'content':
+                    '你是严格的工作汇报格式化引擎。只输出一个 JSON 对象，不输出解释、寒暄、Markdown 代码块。'
+                        '禁止虚构事实：只能使用用户输入里已经出现的信息。',
+              },
+              {'role': 'user', 'content': prompt},
+            ],
+            'temperature': 0.2,
+            if (jsonMode) 'response_format': {'type': 'json_object'},
+          }),
+        );
+      } catch (error) {
+        lastIssues = [
+          ReportValidationIssue('network', '网络请求失败（$error），请重试'),
+        ];
+        continue;
+      }
+
+      if (response.statusCode != 200) {
+        final message = _errorMessage(response, 'AI 接口返回异常');
+        // 部分兼容接口不支持 response_format，降级为纯 prompt 约束再试一次。
+        if (jsonMode && _looksLikeJsonModeUnsupported(response)) {
+          jsonMode = false;
+          attempts -= 1;
+          continue;
+        }
+        lastIssues = [ReportValidationIssue('http', message)];
+        continue;
+      }
+
+      String content;
+      try {
+        final decoded = _decodeJsonResponse(response);
+        final choices = decoded is Map ? decoded['choices'] : null;
+        if (choices is! List || choices.isEmpty) {
+          lastIssues = const [
+            ReportValidationIssue('http', 'AI 返回结构缺少 choices 字段'),
+          ];
+          continue;
+        }
+        final message = choices.first is Map ? choices.first['message'] : null;
+        final raw = message is Map ? message['content'] : null;
+        if (raw is! String || raw.trim().isEmpty) {
+          lastIssues = const [
+            ReportValidationIssue('http', 'AI 返回内容为空'),
+          ];
+          continue;
+        }
+        content = raw;
+        lastRaw = raw;
+      } catch (error) {
+        lastIssues = [
+          ReportValidationIssue('http', '解析 AI 响应失败（$error）'),
+        ];
+        continue;
+      }
+
+      final parsed = _parser.parse(content);
+      if (!parsed.isValid) {
+        lastIssues = [
+          ReportValidationIssue('parse', parsed.error ?? 'AI 输出无法解析'),
+        ];
+        feedback = lastIssues.map((issue) => '- ${issue.message}').join('\n');
+        continue;
+      }
+
+      final validation = _validator.validate(
+        parsed.report!,
+        tomorrowMayBeRestDay: tomorrowMayBeRestDay,
+        todaySourceEmpty: today.isEmpty,
+        tomorrowSourceEmpty: tomorrow.isEmpty,
+      );
+      if (validation.isValid) {
+        return AiGenerationOutcome(
+          report: parsed.report!,
+          fromLocalFallback: parsed.fromTextFallback,
+          attempts: attempts,
+          unresolvedIssues: const [],
+          rawText: lastRaw,
+        );
+      }
+
+      lastIssues = validation.issues;
+      feedback = validation.feedback;
+    }
+
+    return AiGenerationOutcome(
+      report: _localStructured(
+        today,
+        tomorrow,
+        tomorrowMayBeRestDay: tomorrowMayBeRestDay,
+      ),
+      fromLocalFallback: true,
+      attempts: attempts,
+      unresolvedIssues: lastIssues.map((issue) => issue.message).toList(),
+      rawText: lastRaw,
+    );
+  }
+
+  bool _looksLikeJsonModeUnsupported(http.Response response) {
+    if (response.statusCode != 400 && response.statusCode != 422) {
+      return false;
+    }
+    final body = response.body.toLowerCase();
+    return body.contains('response_format') || body.contains('json_object');
+  }
+
+  /// 本地整理：把用户输入按“任务名（进度，完成情况）”结构解析。
+  /// 用于无 API Key 或 AI 多次生成仍不合格时的兜底。
+  AiGeneratedReport _localStructured(
+    String today,
+    String tomorrow, {
+    required bool tomorrowMayBeRestDay,
+  }) {
+    final todayTasks = _parser
+        .parseTaskLines(today, isTomorrow: false)
+        .where((task) => !ReportValidator.isPlaceholder(task.name))
+        .map((task) => AiTaskItem(
+              name: task.name,
+              progress: ReportValidator.todayProgressPattern
+                      .hasMatch(task.progress.trim())
+                  ? task.progress
+                  : '0%',
+              completed: task.completed.trim().isEmpty ? '进行中' : task.completed,
+              planned: task.planned,
+            ))
+        .toList();
+
+    final trimmedTomorrow = tomorrow.trim();
+    final tomorrowIsRest = trimmedTomorrow == '休息' ||
+        trimmedTomorrow.replaceAll(RegExp(r'[。.！!；;\s]'), '') == '休息';
+
+    return AiGeneratedReport(
+      todayTasks: todayTasks,
+      tomorrowTasks: tomorrowIsRest
+          ? const []
+          : _parser
+              .parseTaskLines(trimmedTomorrow, isTomorrow: true)
+              .where((task) => !ReportValidator.isPlaceholder(task.name))
+              .map((task) => AiTaskItem(
+                    name: task.name,
+                    progress: task.progress,
+                    completed:
+                        task.completed.trim().isEmpty ? '继续推进' : task.completed,
+                  ))
+              .toList(),
+      tomorrowIsRest: tomorrowIsRest,
+    );
+  }
+
+  /// 构造 JSON 契约 prompt。格式规则与 ReportValidator 的校验规则一一对应，
+  /// 避免"说的和查的不一致"。
+  String _buildStructuredPrompt({
+    required String todayContent,
+    required String tomorrowContent,
+    required String reportDate,
+    required bool tomorrowMayBeRestDay,
+    required List<MonthlyGoal> monthlyGoals,
+    required String extraFeedback,
+  }) {
+    final buffer = StringBuffer();
+    buffer.writeln('把用户填写的工作内容整理成结构化日报，只输出一个 JSON 对象。');
+    buffer.writeln();
+
+    if (monthlyGoals.isNotEmpty) {
+      buffer.writeln('本月目标（用于对齐，不得凭空引申出新任务）：');
+      for (final goal in monthlyGoals) {
+        buffer.writeln('- 目标：${goal.title}');
+        for (final sub in goal.subGoals) {
+          final status = sub.isDone ? '（本月已完成）' : '（进行中）';
+          buffer.writeln('  · 子目标：${sub.title}$status');
+        }
+      }
+      buffer.writeln(
+          '要求：若今日工作与某子目标相关，任务名尽量沿用子目标的措辞，便于对齐；'
+          '但不得为了对齐而编造未发生的进展。月度目标只是命名参考，'
+          '用户原始输入里没出现的任务绝不能出现在结果中。');
+      buffer.writeln();
+    }
+
+    buffer.writeln('输出 JSON 结构（严格按此 key，不要加别的字段）：');
+    buffer.writeln('''{
+  "today": [
+    {"name": "任务名", "progress": "65%", "completed": "今天完成的工作", "planned": "后续预计完成的工作"}
+  ],
+  "tomorrow": [
+    {"name": "任务名", "progress": "预计80%", "content": "预计完成的内容"}
+  ],
+  "tomorrow_is_rest": false
+}''');
+    buffer.writeln();
+
+    buffer.writeln('格式硬性规则（违反会被程序拒绝并要求重写）：');
+    buffer.writeln('1. "today" 至少一条；每条 name 必须是真实任务名，不能是“无/暂无/未提及”等占位词。');
+    buffer.writeln(
+        '2. "today" 的 progress 只能是纯百分比，例如 "65%"、"100%"；严禁出现“预计”。'
+        '日常持续性工作如果没有可量化进度，写 "0%"，不要留空、不要写“持续跟进”。');
+    buffer.writeln(
+        '3. "today" 的 completed 必填；planned 只在用户原文写了后续/继续/明日/下一步时才填，否则留空字符串。');
+    buffer.writeln(
+        '4. "tomorrow" 的项目性工作 progress 写成 "预计80%" 形式，且不得低于该任务今日进度；'
+        '日常持续性工作（如技术支持、持续跟进）progress 留空，content 写预计完成内容。');
+    buffer.writeln(
+        '5. 今日已 100% 完成且没有后续内容的事项，不得出现在 "tomorrow" 中。');
+    buffer.writeln(
+        '6. 任何字段都不得以省略号“……”或“...”结尾，不得包含 **、#、- 等 Markdown 标记。');
+    buffer.writeln(
+        '7. 条目之间不得重复；同类事项请合并，每个数组最多 15 条。');
+    buffer.writeln(
+        '8. 只能使用用户输入中出现的事实，不得编造任务、客户、数字、风险或成果。');
+    if (tomorrowMayBeRestDay) {
+      buffer.writeln(
+          '9. 汇报日期 $reportDate，明天可能是休息日：若用户已确认休息，'
+          '则 "tomorrow" 输出空数组且 "tomorrow_is_rest" 为 true。');
+    } else {
+      buffer.writeln('9. 汇报日期 $reportDate，"tomorrow_is_rest" 固定为 false。');
+    }
+    if (extraFeedback.trim().isNotEmpty) {
+      buffer.writeln();
+      buffer.writeln('上一版存在以下问题，这一次必须全部修正：');
+      buffer.writeln(extraFeedback.trim());
+    }
+
+    buffer.writeln();
+    buffer.writeln('用户今日工作原始输入：');
+    buffer.writeln(todayContent.isEmpty ? '（空）' : todayContent);
+    buffer.writeln();
+    buffer.writeln('用户明日计划原始输入：');
+    buffer.writeln(tomorrowContent.isEmpty ? '（空）' : tomorrowContent);
+    buffer.writeln();
+    buffer.writeln('现在只输出 JSON 对象。');
+    return buffer.toString();
   }
 }
 
