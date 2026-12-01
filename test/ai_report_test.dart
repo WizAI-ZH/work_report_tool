@@ -326,6 +326,66 @@ a. **接口联调**（100%，完成联调……）
       final line = sanitized.todayTasks.single.toLine();
       expect(line, '威智乐园优化（继续进行目前定下的优化任务开发，并持续收集反馈进行更新。）');
     });
+
+    test('sanitize 去掉只复述任务名的分句', () {
+      final sanitized = ReportValidator.sanitize(const AiGeneratedReport(
+        todayTasks: [
+          AiTaskItem(
+            name: '横琴省赛收尾',
+            progress: '50%',
+            completed: '横琴省赛收尾',
+            planned: '成绩公布后解决相关问题',
+          ),
+        ],
+        tomorrowTasks: [],
+      ));
+      expect(sanitized.todayTasks.single.toLine(), '横琴省赛收尾（50%，成绩公布后解决相关问题）');
+    });
+
+    test('今日有未完成事项时，明日计划不能为空', () {
+      final result = validator.validate(
+        report(
+          today: const [
+            AiTaskItem(
+              name: '横琴省赛收尾',
+              progress: '50%',
+              completed: '已将现场核心物资带回公司',
+              planned: '成绩公布后解决相关问题',
+            ),
+          ],
+          tomorrow: const [],
+        ),
+        tomorrowMayBeRestDay: false,
+        tomorrowSourceEmpty: true,
+      );
+      expect(result.isValid, isFalse);
+      expect(result.issues.map((i) => i.code),
+          contains('tomorrow_missing_unfinished'));
+    });
+
+    test('未完成事项已带到明日时通过校验', () {
+      final result = validator.validate(
+        report(
+          today: const [
+            AiTaskItem(
+              name: '横琴省赛收尾',
+              progress: '50%',
+              completed: '已将现场核心物资带回公司',
+            ),
+          ],
+          tomorrow: const [
+            AiTaskItem(
+              name: '横琴省赛收尾',
+              progress: '预计80%',
+              completed: '成绩公布后解决相关问题',
+            ),
+          ],
+        ),
+        tomorrowMayBeRestDay: false,
+        tomorrowSourceEmpty: true,
+      );
+      expect(result.isValid, isTrue, reason: result.feedback);
+    });
   });
 
   group('AiService.generateStructured', () {

@@ -74,6 +74,24 @@ void main() {
       expect(record.report, contains('a. 继续测试'));
     });
 
+    test('生成汇报时去掉今日进度里的“预计”', () {
+      final record = service.buildReport(
+        user: '张三',
+        department: '研发部',
+        date: '2026-12-01',
+        template: ReportService.defaultTemplate,
+        fields: {
+          'today_work': '横琴省赛收尾（预计50%，成绩公布后解决相关问题）',
+          'tomorrow_plan': '横琴省赛收尾（预计80%，成绩公布后解决相关问题）',
+        },
+      );
+
+      expect(record.report, contains('横琴省赛收尾（50%，成绩公布后解决相关问题）'));
+      expect(record.report, isNot(contains('今日工作完成情况：\na. 横琴省赛收尾（预计')));
+      // 明日计划保留“预计”进度，不受影响。
+      expect(record.report, contains('横琴省赛收尾（预计80%，成绩公布后解决相关问题）'));
+    });
+
     test('rolls older draft tomorrow plan into today work', () {
       final rolled = service.rollDraftToTodayIfNeeded(
         {

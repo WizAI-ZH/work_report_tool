@@ -136,13 +136,30 @@ class ReportValidator {
   }
 
   /// 兜底清洗：即使 AI 反复写出重复内容，也不会原样呈现给用户。
+  /// 1) 去掉同一字段里重复的分句；2) completed 与 planned 重复时丢掉 planned；
+  /// 3) 去掉只是把任务名复述一遍的分句（“横琴省赛收尾，横琴省赛收尾”）。
   static AiGeneratedReport sanitize(AiGeneratedReport report) {
     List<AiTaskItem> clean(List<AiTaskItem> tasks) {
       return [
         for (final task in tasks)
           () {
-            final completed = _collapseRepeatedSegments(task.completed);
-            var planned = _collapseRepeatedSegments(task.planned);
+            final nameKey = _normalizeDetail(task.name);
+            String dropNameEcho(String value) {
+              if (value.trim().isEmpty) {
+                return value;
+              }
+              final kept = value
+                  .split('，')
+                  .map((part) => part.trim())
+                  .where((part) => part.isNotEmpty)
+                  .where((part) => _normalizeDetail(part) != nameKey)
+                  .toList();
+              return kept.join('，');
+            }
+
+            final completed =
+                dropNameEcho(_collapseRepeatedSegments(task.completed));
+            var planned = dropNameEcho(_collapseRepeatedSegments(task.planned));
             if (isDuplicateDetail(completed, planned)) {
               planned = '';
             }
@@ -240,6 +257,7 @@ class ReportValidator {
     }
 
     final todaySeen = <String>{};
+    final unfinished = <({String name, String reason})>[];
     for (var i = 0; i < report.todayTasks.length; i++) {
       final task = report.todayTasks[i];
       final label = '今日第 ${i + 1} 条';
@@ -308,6 +326,13 @@ class ReportValidator {
               '请把后续内容改写成明天或之后具体要做什么；'
               '用户原文没有后续内容时，planned 必须留空字符串。',
         ));
+      }
+
+      final percent = parsePercent(progress);
+      if (percent != null && percent < 100) {
+        unfinished.add((name: task.name, reason: '进度只有 $percent%，还没做完'));
+      } else if (task.planned.trim().isNotEmpty) {
+        unfinished.add((name: task.name, reason: '写了后续内容，说明还没收尾'));
       }
 
       _checkTextHygiene(issues, label, [task.name, task.completed, task.planned]);
@@ -420,6 +445,28 @@ class ReportValidator {
 
       _checkTextHygiene(
           issues, label, [task.name, task.completed, task.planned]);
+    }
+
+    // 今日未完成的事项必须延续到明日计划，避免 AI 把明日计划留空。
+    final tomorrowNames = [
+      for (final task in report.tomorrowTasks) normalizeName(task.name),
+    ].where((name) => name.isNotEmpty).toList();
+    for (final item in unfinished) {
+      final key = normalizeName(item.name);
+      if (key.isEmpty) {
+        continue;
+      }
+      final covered = tomorrowNames.any(
+        (other) => other == key || other.contains(key) || key.contains(other),
+      );
+      if (!covered) {
+        issues.add(ReportValidationIssue(
+          'tomorrow_missing_unfinished',
+          '今日“${item.name}”${item.reason}，属于未完成事项，'
+              '必须继续出现在明日工作计划中，并写明明天预计做什么；'
+              '只要今日存在未完成事项，明日计划就不能留空。',
+        ));
+      }
     }
 
     return ReportValidationResult(issues);

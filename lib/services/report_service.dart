@@ -92,6 +92,35 @@ class ReportService {
     return '${_safeTokenPart(user)}_${_safeTokenPart(department)}_${_safeTokenPart(date)}';
   }
 
+  /// 今日完成情况的进度不能带“预计”。用户可能直接在输入框写“预计50%”，
+  /// 生成汇报时统一纠正成“50%”；只在括号第一段确实是百分比时才动，避免误改正文。
+  String normalizeTodayProgress(String text) {
+    return text.split('\n').map((rawLine) {
+      final line = rawLine.trim();
+      if (line.isEmpty) {
+        return rawLine;
+      }
+      final match = RegExp(r'^(.*?)[（(]([^）)]*)[）)]\s*$').firstMatch(line);
+      if (match == null) {
+        return rawLine;
+      }
+      final parts = match
+          .group(2)!
+          .split(RegExp(r'[,，]'))
+          .map((part) => part.trim())
+          .toList();
+      if (parts.isEmpty || !parts.first.contains('预计')) {
+        return rawLine;
+      }
+      final percent = RegExp(r'(\d{1,3})\s*%').firstMatch(parts.first);
+      if (percent == null) {
+        return rawLine;
+      }
+      parts[0] = '${percent.group(1)}%';
+      return '${match.group(1)}（${parts.join('，')}）';
+    }).join('\n');
+  }
+
   ReportRecord buildReport({
     required String user,
     required String department,
@@ -112,6 +141,9 @@ class ReportService {
         value = value.isEmpty && item.key == 'tomorrow_plan'
             ? 'a. 休息'
             : formatWithBullets(value);
+      }
+      if (item.key == 'today_work') {
+        value = normalizeTodayProgress(value);
       }
       storedFields[item.key] = value;
       output.add('${item.title}：\n$value\n');

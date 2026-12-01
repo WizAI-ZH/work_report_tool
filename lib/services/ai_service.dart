@@ -472,20 +472,41 @@ $tomorrowContent
     final tomorrowIsRest = trimmedTomorrow == '休息' ||
         trimmedTomorrow.replaceAll(RegExp(r'[。.！!；;\s]'), '') == '休息';
 
+    final tomorrowTasks = tomorrowIsRest
+        ? <AiTaskItem>[]
+        : _parser
+            .parseTaskLines(trimmedTomorrow, isTomorrow: true)
+            .where((task) => !ReportValidator.isPlaceholder(task.name))
+            .map((task) => AiTaskItem(
+                  name: task.name,
+                  progress: task.progress,
+                  completed:
+                      task.completed.trim().isEmpty ? '继续推进' : task.completed,
+                ))
+            .toList();
+
+    // 明日输入为空时，把今日未完成的事项带到明日，避免明日计划整段空白。
+    if (tomorrowTasks.isEmpty && !tomorrowIsRest) {
+      final carried = <String>{};
+      for (final task in todayTasks) {
+        final percent = ReportValidator.parsePercent(task.progress);
+        final unfinished =
+            (percent != null && percent < 100) || task.planned.trim().isNotEmpty;
+        if (!unfinished || !carried.add(task.name)) {
+          continue;
+        }
+        final content =
+            task.planned.trim().isNotEmpty ? task.planned : task.completed;
+        tomorrowTasks.add(AiTaskItem(
+          name: task.name,
+          completed: content.trim().isEmpty ? '继续推进' : content,
+        ));
+      }
+    }
+
     return AiGeneratedReport(
       todayTasks: todayTasks,
-      tomorrowTasks: tomorrowIsRest
-          ? const []
-          : _parser
-              .parseTaskLines(trimmedTomorrow, isTomorrow: true)
-              .where((task) => !ReportValidator.isPlaceholder(task.name))
-              .map((task) => AiTaskItem(
-                    name: task.name,
-                    progress: task.progress,
-                    completed:
-                        task.completed.trim().isEmpty ? '继续推进' : task.completed,
-                  ))
-              .toList(),
+      tomorrowTasks: tomorrowTasks,
       tomorrowIsRest: tomorrowIsRest,
     );
   }
@@ -547,7 +568,9 @@ $tomorrowContent
         '4. "tomorrow" 的项目性工作 progress 写成 "预计80%" 形式，且不得低于该任务今日进度；'
         '日常持续性工作（如技术支持、持续跟进）progress 留空，content 写预计完成内容。');
     buffer.writeln(
-        '5. 今日已 100% 完成且没有后续内容的事项，不得出现在 "tomorrow" 中。');
+        '5. 今日已 100% 完成且没有后续内容的事项，不得出现在 "tomorrow" 中；'
+        '但只要 "today" 里存在进度低于 100% 或写了 planned 的事项，'
+        '"tomorrow" 就绝不能是空数组，必须逐条写出这些未完成事项明天预计做什么。');
     buffer.writeln(
         '6. 任何字段都不得以省略号“……”或“...”结尾，不得包含 **、#、- 等 Markdown 标记。');
     buffer.writeln(
