@@ -33,7 +33,7 @@ const _appName = '威智工作汇报器';
 // 注意：此版本号必须与 pubspec.yaml 的 version 字段保持一致！
 // 应用内更新检查依赖此值与 GitHub Release 最新 tag 对比，若忘记
 // 同步更新，会导致安装新版本后仍误报"发现新版本"。
-const _appVersion = '1.3.4';
+const _appVersion = '1.3.5';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -606,14 +606,22 @@ class _HomePageState extends State<HomePage> {
     if (title.isEmpty) {
       return;
     }
-    if (controller.text.contains(title)) {
+    // 按任务名判断是否已带入，避免“空天课程优化”被“空天课程优化二期”误判成已存在。
+    final existingNames = _parseTemplateRows(controller.text)
+        .map((row) => row.name.trim())
+        .where((name) => name.isNotEmpty);
+    if (existingNames.any((name) =>
+        name == title || name.contains(title) || title.contains(name))) {
       _showSnack('“$title”已经在今日工作里了');
       return;
     }
-    final progress = sub.progress.trim().isEmpty ? '0%' : sub.progress.trim();
-    final line = '$title（$progress，待补充今日进展）';
-    final existing = controller.text.trimRight();
-    controller.text = existing.isEmpty ? line : '$existing\n$line';
+    // 子目标没写进度时不补 0%，避免恒常性工作被凭空加上进度。
+    final progress = sub.progress.trim();
+    final line = progress.isEmpty
+        ? '$title（待补充今日进展）'
+        : '$title（$progress，待补充今日进展）';
+    final currentText = controller.text.trimRight();
+    controller.text = currentText.isEmpty ? line : '$currentText\n$line';
     _saveDraftQuietly();
     _showSnack('已带入“$title”，记得把进展补完整');
   }
@@ -2626,22 +2634,20 @@ class _TemplateFieldEditor extends StatefulWidget {
 }
 
 class _TemplateFieldEditorState extends State<_TemplateFieldEditor> {
-  late final List<_TaskRowControllers> _rows;
+  late List<_TaskRowControllers> _rows;
 
   @override
   void initState() {
     super.initState();
-    final parsed = _parseTemplateRows(widget.controller.text);
-    _rows = parsed.isEmpty
-        ? [_TaskRowControllers.empty()]
-        : parsed.map(_TaskRowControllers.fromRow).toList();
-    for (final row in _rows) {
-      row.addListener(_syncToController);
-    }
+    _rows = _buildRows(widget.controller.text);
+    // 点击月度子目标、应用 AI 建议等外部操作会直接改文本；
+    // 不监听的话文本里有内容、界面上却没有对应行。
+    widget.controller.addListener(_onTextChangedOutside);
   }
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onTextChangedOutside);
     for (final row in _rows) {
       row.removeListener(_syncToController);
       row.dispose();
@@ -2649,11 +2655,38 @@ class _TemplateFieldEditorState extends State<_TemplateFieldEditor> {
     super.dispose();
   }
 
+  List<_TaskRowControllers> _buildRows(String text) {
+    final parsed = _parseTemplateRows(text);
+    final rows = parsed.isEmpty
+        ? [_TaskRowControllers.empty()]
+        : parsed.map(_TaskRowControllers.fromRow).toList();
+    for (final row in rows) {
+      row.addListener(_syncToController);
+    }
+    return rows;
+  }
+
   void _syncToController() {
     final serialized = _serializeTemplateRows(
         _rows.map((row) => row.toRow()).toList());
     if (serialized != widget.controller.text) {
       widget.controller.text = serialized;
+    }
+  }
+
+  /// 文本被外部改动时重建行；自己写回文本（_syncToController）不算外部改动。
+  void _onTextChangedOutside() {
+    final text = widget.controller.text;
+    final current = _serializeTemplateRows(
+        _rows.map((row) => row.toRow()).toList());
+    if (text == current) {
+      return;
+    }
+    final old = _rows;
+    setState(() => _rows = _buildRows(text));
+    for (final row in old) {
+      row.removeListener(_syncToController);
+      row.dispose();
     }
   }
 
@@ -2980,11 +3013,16 @@ List<_TaskRow> _parseTemplateRows(String text) {
           .map((part) => part.trim())
           .where((part) => part.isNotEmpty)
           .toList();
+      // 只有百分比才算“进度”；第一段不是百分比时（例如“待补充今日进展”）
+      // 归到“当前工作节点”，否则会跑到进度框里，来回序列化还会改坏原文。
+      final hasProgress =
+          parts.isNotEmpty && RegExp(r'^预计?\s*\d{1,3}\s*%$').hasMatch(parts[0]);
+      final rest = parts.sublist(hasProgress ? 1 : 0);
       rows.add(_TaskRow(
         name: name,
-        progress: parts.isNotEmpty ? parts[0] : '',
-        current: parts.length > 1 ? parts[1] : '',
-        planned: parts.length > 2 ? parts.sublist(2).join('，') : '',
+        progress: hasProgress ? parts[0] : '',
+        current: rest.isNotEmpty ? rest[0] : '',
+        planned: rest.length > 1 ? rest.sublist(1).join('，') : '',
       ));
     } else {
       rows.add(_TaskRow(name: withoutBullet));

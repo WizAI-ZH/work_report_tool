@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:work_report_generator/main.dart';
 import 'package:work_report_generator/models/report_models.dart';
 import 'package:work_report_generator/services/archive_service.dart';
+import 'package:work_report_generator/services/goal_service.dart';
 import 'package:work_report_generator/services/keyboard_injector.dart';
 import 'package:work_report_generator/services/storage_service.dart';
 import 'package:work_report_generator/services/update_service.dart';
@@ -52,7 +53,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('威智工作汇报器'), findsOneWidget);
-    expect(find.text('v1.3.4'), findsOneWidget);
+    expect(find.text('v1.3.5'), findsOneWidget);
     expect(find.byIcon(Icons.settings_suggest_outlined), findsOneWidget);
     expect(find.byIcon(Icons.flag_outlined), findsOneWidget);
     expect(find.byIcon(Icons.view_kanban_outlined), findsOneWidget);
@@ -79,7 +80,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('威智工作汇报器'), findsOneWidget);
-    expect(find.text('v1.3.4'), findsOneWidget);
+    expect(find.text('v1.3.5'), findsOneWidget);
     expect(find.byIcon(Icons.system_update_alt), findsOneWidget);
     expect(find.byIcon(Icons.more_vert), findsOneWidget);
     expect(find.byIcon(Icons.tune), findsNothing);
@@ -141,6 +142,63 @@ void main() {
     expect(find.text('导出 CSV'), findsOneWidget);
     popPage();
     await settle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('点击月度子目标后模板填写区立刻出现对应行', (tester) async {
+    tester.view.physicalSize = const Size(1200, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final storage = StorageService(baseDirectory: tempDir);
+    final now = DateTime.now();
+    // testWidgets 的测试体运行在假时钟里，真实文件 IO 必须放在 runAsync 中才会完成。
+    await tester.runAsync(() async {
+      await storage.saveDraft({
+        'user': '张三',
+        'department': '研发部',
+        'date': '${now.year.toString().padLeft(4, '0')}-'
+            '${now.month.toString().padLeft(2, '0')}-'
+            '${now.day.toString().padLeft(2, '0')}',
+        'field_today_work': '电教省赛配套资料开发（50%，优化课件）',
+      });
+      await GoalService(storage: storage).upsert(MonthlyGoal(
+        id: 'goal_test',
+        month: GoalService.monthKey(now),
+        title: '电教省赛3D空天项目',
+        subGoals: const [
+          MonthlySubGoal(id: 'sub_test', title: '空天课程优化'),
+        ],
+        createdAt: '2026-12-07 09:00:00',
+      ));
+    });
+
+    await tester.pumpWidget(const WorkReportApp());
+    // 启动时有十几次串行文件读取，每次都要让真实事件循环跑一会儿才能继续；
+    // 条件不满足就多跑几轮，避免在不同机器上因为 IO 快慢而偶发失败。
+    for (var i = 0; i < 120; i++) {
+      await tester.pump();
+      await tester
+          .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+      if (find.text('模板填写').evaluate().isNotEmpty) {
+        break;
+      }
+    }
+
+    // 切到模板填写模式，此时今日工作只有一行。
+    await tester.tap(find.text('模板填写'));
+    await tester.pump();
+    expect(find.text('电教省赛配套资料开发'), findsOneWidget);
+
+    // 点击月度子目标，文本里追加的新行必须立刻在模板区显示出来。
+    await tester.tap(find.text('空天课程优化'));
+    await tester.pump();
+
+    expect(find.text('空天课程优化'), findsWidgets);
+    expect(find.text('待补充今日进展'), findsOneWidget);
+    expect(find.text('“空天课程优化”已经在今日工作里了'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
