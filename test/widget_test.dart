@@ -9,6 +9,7 @@ import 'package:work_report_generator/services/goal_service.dart';
 import 'package:work_report_generator/services/keyboard_injector.dart';
 import 'package:work_report_generator/services/storage_service.dart';
 import 'package:work_report_generator/services/update_service.dart';
+import 'package:work_report_generator/ui/goal_page.dart';
 import 'package:work_report_generator/ui/send_settings_page.dart';
 
 void main() {
@@ -53,7 +54,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('威智工作汇报器'), findsOneWidget);
-    expect(find.text('v1.3.5'), findsOneWidget);
+    expect(find.text('v1.3.6'), findsOneWidget);
     expect(find.byIcon(Icons.settings_suggest_outlined), findsOneWidget);
     expect(find.byIcon(Icons.flag_outlined), findsOneWidget);
     expect(find.byIcon(Icons.view_kanban_outlined), findsOneWidget);
@@ -80,7 +81,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('威智工作汇报器'), findsOneWidget);
-    expect(find.text('v1.3.5'), findsOneWidget);
+    expect(find.text('v1.3.6'), findsOneWidget);
     expect(find.byIcon(Icons.system_update_alt), findsOneWidget);
     expect(find.byIcon(Icons.more_vert), findsOneWidget);
     expect(find.byIcon(Icons.tune), findsNothing);
@@ -199,6 +200,58 @@ void main() {
     expect(find.text('空天课程优化'), findsWidgets);
     expect(find.text('待补充今日进展'), findsOneWidget);
     expect(find.text('“空天课程优化”已经在今日工作里了'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('修改子目标名称后列表显示新名称', (tester) async {
+    tester.view.physicalSize = const Size(1200, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final service = GoalService(storage: StorageService(baseDirectory: tempDir));
+    await tester.runAsync(() async {
+      await service.upsert(const MonthlyGoal(
+        id: 'goal_edit',
+        month: '2026-12',
+        title: '电教省赛3D空天项目',
+        subGoals: [MonthlySubGoal(id: 'sub_edit', title: '接口层')],
+        createdAt: '2026-12-01 09:00:00',
+      ));
+    });
+
+    await tester.pumpWidget(MaterialApp(
+      home: MonthlyGoalPage(service: service, initialMonth: '2026-12'),
+    ));
+    for (var i = 0; i < 60; i++) {
+      await tester.pump();
+      await tester
+          .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+      if (find.text('接口层').evaluate().isNotEmpty) {
+        break;
+      }
+    }
+
+    await tester.tap(find.byIcon(Icons.more_vert).last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('编辑子目标').last);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField).first, '接口层与服务层');
+    await tester.tap(find.text('保存'));
+    // 保存后要等对话框关闭、落盘和重新加载都完成，不能只看某一帧的文案。
+    for (var i = 0; i < 40; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester
+          .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+
+    expect(find.text('接口层与服务层'), findsOneWidget);
+    final saved = await tester.runAsync(() => service.loadForMonth('2026-12'));
+    expect(saved!.single.subGoals.single.title, '接口层与服务层');
+    expect(saved.single.subGoals.single.id, 'sub_edit');
     expect(tester.takeException(), isNull);
   });
 

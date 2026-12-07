@@ -163,6 +163,7 @@ class _MonthlyGoalPageState extends State<MonthlyGoalPage> {
     await widget.service.updateSubGoal(
       goal.id,
       sub.id,
+      title: result.title,
       progress: result.progress,
       status: result.status,
       note: result.note,
@@ -387,7 +388,7 @@ class _MonthlyGoalPageState extends State<MonthlyGoalPage> {
                     }
                   },
                   itemBuilder: (context) => const [
-                    PopupMenuItem(value: 'edit', child: Text('编辑进度')),
+                    PopupMenuItem(value: 'edit', child: Text('编辑子目标')),
                     PopupMenuItem(value: 'delete', child: Text('删除子目标')),
                   ],
                 ),

@@ -70,6 +70,27 @@ void main() {
       expect(GoalService.overallCompletion(goals), 0.5);
     });
 
+    test('修改子目标名称后保存生效', () async {
+      final service = GoalService(storage: StorageService(baseDirectory: tempDir));
+      await service.upsert(const MonthlyGoal(
+        id: 'g1',
+        month: '2026-08',
+        title: '完成重构',
+        subGoals: [
+          MonthlySubGoal(id: 's1', title: '接口层', progress: '40%'),
+        ],
+        createdAt: '2026-08-01 09:00:00',
+      ));
+
+      await service.updateSubGoal('g1', 's1',
+          title: '接口层与服务层', progress: '60%');
+      final goals = await service.loadForMonth('2026-08');
+
+      expect(goals.single.subGoals.single.title, '接口层与服务层');
+      expect(goals.single.subGoals.single.progress, '60%');
+      expect(goals.single.subGoals.single.id, 's1');
+    });
+
     test('删除目标', () async {
       final service = GoalService(storage: StorageService(baseDirectory: tempDir));
       await service.upsert(const MonthlyGoal(

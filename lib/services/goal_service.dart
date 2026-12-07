@@ -51,10 +51,11 @@ class GoalService {
     return goals;
   }
 
-  /// 更新子目标进度/状态，返回更新后的全量列表。
+  /// 更新子目标名称/进度/状态，返回更新后的全量列表。
   Future<List<MonthlyGoal>> updateSubGoal(
     String goalId,
     String subGoalId, {
+    String? title,
     String? progress,
     String? status,
     String? note,
@@ -69,7 +70,8 @@ class GoalService {
       if (sub.id != subGoalId) {
         return sub;
       }
-      return sub.copyWith(progress: progress, status: status, note: note);
+      return sub.copyWith(
+          title: title, progress: progress, status: status, note: note);
     }).toList();
     goals[goalIndex] = goal.copyWith(subGoals: subGoals);
     await _storage.saveMonthlyGoals(goals);

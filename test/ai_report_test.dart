@@ -266,13 +266,66 @@ a. **接口联调**（100%，完成联调……）
                 progress: '',
                 completed: '继续优化任务开发并收集反馈'),
           ],
-          tomorrow: const [],
+          // 没写进度的持续工作也要带到明日，但同样不补进度。
+          tomorrow: const [
+            AiTaskItem(
+                name: '威智乐园优化',
+                progress: '',
+                completed: '继续优化任务开发并收集反馈'),
+          ],
         ),
         tomorrowMayBeRestDay: false,
         todaySource: '威智乐园优化（继续优化任务开发并收集反馈）',
         tomorrowSourceEmpty: true,
       );
       expect(result.isValid, isTrue, reason: result.feedback);
+    });
+
+    test('没写进度的持续工作没带到明日时给出提示', () {
+      final result = validator.validate(
+        report(
+          today: const [
+            AiTaskItem(
+                name: '威智乐园优化',
+                progress: '',
+                completed: '继续优化任务开发并收集反馈'),
+          ],
+          tomorrow: const [],
+        ),
+        tomorrowMayBeRestDay: false,
+        todaySource: '威智乐园优化（继续优化任务开发并收集反馈）',
+        tomorrowSourceEmpty: true,
+      );
+      expect(result.isValid, isFalse);
+      expect(
+          result.issues.map((i) => i.code),
+          contains('tomorrow_missing_unfinished'));
+    });
+
+    test('明日进度一天推进超过 15 个百分点时给出提示', () {
+      final result = validator.validate(
+        report(
+          today: const [
+            AiTaskItem(
+              name: '横琴省赛收尾',
+              progress: '90%',
+              completed: '已清点物资并运回仓库',
+            ),
+          ],
+          tomorrow: const [
+            AiTaskItem(
+              name: '横琴省赛收尾',
+              progress: '预计100%',
+              completed: '完成收尾剩余工作',
+            ),
+          ],
+        ),
+        tomorrowMayBeRestDay: false,
+        tomorrowSourceEmpty: true,
+      );
+      expect(result.isValid, isFalse);
+      expect(result.issues.map((i) => i.code),
+          contains('tomorrow_progress_jump'));
     });
 
     test('用户写了进度时，AI 不能省略', () {
@@ -342,6 +395,18 @@ a. **接口联调**（100%，完成联调……）
       expect(sanitized.todayTasks.single.toLine(), '横琴省赛收尾（50%，成绩公布后解决相关问题）');
     });
 
+    test('sanitize 把明日进度收敛到一天最多推进 15 个百分点', () {
+      final sanitized = ReportValidator.sanitize(const AiGeneratedReport(
+        todayTasks: [
+          AiTaskItem(name: '空天课程优化', progress: '90%', completed: '已适配教学系统'),
+        ],
+        tomorrowTasks: [
+          AiTaskItem(name: '空天课程优化', progress: '预计100%', completed: '持续跟进客户反馈'),
+        ],
+      ));
+      expect(sanitized.tomorrowTasks.single.progress, '预计95%');
+    });
+
     test('今日有未完成事项时，明日计划不能为空', () {
       final result = validator.validate(
         report(
@@ -376,7 +441,7 @@ a. **接口联调**（100%，完成联调……）
           tomorrow: const [
             AiTaskItem(
               name: '横琴省赛收尾',
-              progress: '预计80%',
+              progress: '预计60%',
               completed: '成绩公布后解决相关问题',
             ),
           ],
@@ -417,7 +482,7 @@ a. **接口联调**（100%，完成联调……）
                     {'name': '接口联调', 'progress': '65%', 'completed': '完成主流程联调'},
                   ],
                   'tomorrow': [
-                    {'name': '接口联调', 'progress': '预计90%', 'content': '完成剩余联调'},
+                    {'name': '接口联调', 'progress': '预计75%', 'content': '完成剩余联调'},
                   ],
                 });
           return http.Response(
@@ -640,7 +705,12 @@ a. **接口联调**（100%，完成联调……）
                       'completed': duplicated,
                     }
                   ],
-                  'tomorrow': [],
+                  'tomorrow': [
+                    {
+                      'name': '威智乐园优化',
+                      'content': '继续优化任务开发并收集反馈',
+                    }
+                  ],
                 });
           return http.Response(
             jsonEncode({

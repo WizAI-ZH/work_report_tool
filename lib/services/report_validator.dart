@@ -57,6 +57,11 @@ class ReportValidator {
 
   static const maxTasksPerSection = 15;
 
+  /// 明日预计进度相对今日最多推进的百分点数，以及明日进度上限。
+  /// 避免出现“今天 90%，明天就 100%”这种不切实际的跳跃。
+  static const maxDailyProgressStep = 15;
+  static const maxTomorrowPercent = 95;
+
   /// 解析百分比数字，失败返回 null。
   static int? parsePercent(String text) {
     final match = RegExp(r'(\d{1,3})\s*%').firstMatch(text.replaceAll('预计', ''));
@@ -139,7 +144,25 @@ class ReportValidator {
   /// 1) 去掉同一字段里重复的分句；2) completed 与 planned 重复时丢掉 planned；
   /// 3) 去掉只是把任务名复述一遍的分句（“横琴省赛收尾，横琴省赛收尾”）。
   static AiGeneratedReport sanitize(AiGeneratedReport report) {
-    List<AiTaskItem> clean(List<AiTaskItem> tasks) {
+    // 明日预计进度不能比今日推进太快，这里按今日同任务的进度做兜底收敛。
+    final todayPercent = <String, int?>{
+      for (final task in report.todayTasks)
+        normalizeName(task.name): parsePercent(task.progress),
+    };
+    String clampTomorrowProgress(AiTaskItem task) {
+      final today = todayPercent[normalizeName(task.name)];
+      final percent = parsePercent(task.progress);
+      if (today == null || percent == null) {
+        return task.progress;
+      }
+      final cap = (today + maxDailyProgressStep).clamp(0, maxTomorrowPercent);
+      if (percent <= cap) {
+        return task.progress;
+      }
+      return '预计$cap%';
+    }
+
+    List<AiTaskItem> clean(List<AiTaskItem> tasks, {bool tomorrow = false}) {
       return [
         for (final task in tasks)
           () {
@@ -163,12 +186,16 @@ class ReportValidator {
             if (isDuplicateDetail(completed, planned)) {
               planned = '';
             }
-            if (completed == task.completed && planned == task.planned) {
+            final progress =
+                tomorrow ? clampTomorrowProgress(task) : task.progress;
+            if (completed == task.completed &&
+                planned == task.planned &&
+                progress == task.progress) {
               return task;
             }
             return AiTaskItem(
               name: task.name,
-              progress: task.progress,
+              progress: progress,
               completed: completed,
               planned: planned,
             );
@@ -178,7 +205,7 @@ class ReportValidator {
 
     return AiGeneratedReport(
       todayTasks: clean(report.todayTasks),
-      tomorrowTasks: clean(report.tomorrowTasks),
+      tomorrowTasks: clean(report.tomorrowTasks, tomorrow: true),
       tomorrowIsRest: report.tomorrowIsRest,
     );
   }
@@ -329,7 +356,9 @@ class ReportValidator {
       }
 
       final percent = parsePercent(progress);
-      if (percent != null && percent < 100) {
+      if (percent == null) {
+        unfinished.add((name: task.name, reason: '没有写进度，属于还在进行的工作'));
+      } else if (percent < 100) {
         unfinished.add((name: task.name, reason: '进度只有 $percent%，还没做完'));
       } else if (task.planned.trim().isNotEmpty) {
         unfinished.add((name: task.name, reason: '写了后续内容，说明还没收尾'));
@@ -435,6 +464,18 @@ class ReportValidator {
           '$label 的预计进度 $tomorrowPercent% 低于今日进度 $todayPercent%，'
               '明日进度不能倒退，必须大于等于今日进度。',
         ));
+      }
+      // 一天最多推进 15 个百分点，且最高 95%：90% 的活明天就 100% 不符合实际。
+      if (todayPercent != null && tomorrowPercent != null) {
+        final cap = (todayPercent + maxDailyProgressStep).clamp(0, maxTomorrowPercent);
+        if (tomorrowPercent > cap) {
+          issues.add(ReportValidationIssue(
+            'tomorrow_progress_jump',
+            '$label 的预计进度 $tomorrowPercent% 比今日 $todayPercent% 推进太快，'
+                '一天最多推进 $maxDailyProgressStep 个百分点，'
+                '这里最多写“预计$cap%”。',
+          ));
+        }
       }
       if (todayCompletedByName[key] == true) {
         issues.add(ReportValidationIssue(
