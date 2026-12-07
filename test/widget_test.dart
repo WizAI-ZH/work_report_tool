@@ -52,7 +52,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('威智工作汇报器'), findsOneWidget);
-    expect(find.text('v1.3.2'), findsOneWidget);
+    expect(find.text('v1.3.3'), findsOneWidget);
     expect(find.byIcon(Icons.settings_suggest_outlined), findsOneWidget);
     expect(find.byIcon(Icons.flag_outlined), findsOneWidget);
     expect(find.byIcon(Icons.view_kanban_outlined), findsOneWidget);
@@ -79,7 +79,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('威智工作汇报器'), findsOneWidget);
-    expect(find.text('v1.3.2'), findsOneWidget);
+    expect(find.text('v1.3.3'), findsOneWidget);
     expect(find.byIcon(Icons.system_update_alt), findsOneWidget);
     expect(find.byIcon(Icons.more_vert), findsOneWidget);
     expect(find.byIcon(Icons.tune), findsNothing);

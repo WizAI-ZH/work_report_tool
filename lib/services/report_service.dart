@@ -11,6 +11,37 @@ class ReportService {
   String logicalToday([DateTime? now]) =>
       DateFormat('yyyy-MM-dd').format(now ?? DateTime.now());
 
+  static const _restWords = {
+    '休息',
+    '休息日',
+    '休假',
+    '放假',
+    '调休',
+    '公休',
+    '年假',
+    '病假',
+    '事假',
+    '无',
+  };
+
+  /// 判断一段文本是不是“休息/放假”这类非工作日描述。
+  /// 昨日明日计划写了休息时，不能把它当成任务搬到今日工作。
+  bool isRestDay(String text) {
+    final lines = text
+        .split('\n')
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .map((line) =>
+            line.replaceFirst(RegExp(r'^[a-zA-Z]{1,2}[.、]\s*'), ''))
+        .map((line) => line.replaceAll(RegExp(r'[。.！!；;\s]'), ''))
+        .where((line) => line.isNotEmpty)
+        .toList();
+    if (lines.isEmpty) {
+      return false;
+    }
+    return lines.every(_restWords.contains);
+  }
+
   Map<String, String> rollDraftToTodayIfNeeded(
     Map<String, String> draft, {
     DateTime? now,
@@ -25,12 +56,15 @@ class ReportService {
     if (draftDay == null || todayDay == null || !draftDay.isBefore(todayDay)) {
       return draft;
     }
+    final previousTomorrow = draft['field_tomorrow_plan']?.trim() ?? '';
+    // 昨日明日计划是“休息”时跳过：今天照常上班，不能把“休息”当成任务搬过来。
+    final carryOver =
+        previousTomorrow.isNotEmpty && !isRestDay(previousTomorrow);
     return {
       'user': draft['user'] ?? '',
       'department': draft['department'] ?? '',
       'date': today,
-      if ((draft['field_tomorrow_plan']?.trim().isNotEmpty ?? false))
-        'field_today_work': draft['field_tomorrow_plan']!,
+      if (carryOver) 'field_today_work': draft['field_tomorrow_plan']!,
       'field_tomorrow_plan': '',
     };
   }
@@ -134,7 +168,8 @@ class ReportService {
 
     for (final item in template) {
       var value = fields[item.key]?.trim() ?? '';
-      if (item.key == 'today_work' && value.isEmpty) {
+      if (item.key == 'today_work' && value.isEmpty &&
+          !isRestDay(lastTomorrow)) {
         value = lastTomorrow;
       }
       if (item.key == 'today_work' || item.key == 'tomorrow_plan') {

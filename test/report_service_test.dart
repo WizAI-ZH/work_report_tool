@@ -109,6 +109,38 @@ void main() {
       expect(rolled['field_tomorrow_plan'], '');
     });
 
+    test('昨日明日计划是休息时，不搬进今日工作', () {
+      final rolled = service.rollDraftToTodayIfNeeded(
+        {
+          'user': '张三',
+          'department': '研发部',
+          'date': '2025-12-06',
+          'field_today_work': 'a. 整理资料',
+          'field_tomorrow_plan': 'a. 休息',
+        },
+        now: DateTime(2025, 12, 7),
+      );
+
+      expect(rolled['date'], '2025-12-07');
+      expect(rolled['field_today_work'], isNull);
+      expect(rolled['field_tomorrow_plan'], '');
+    });
+
+    test('休息日不会被当成今日工作兜底内容', () {
+      final record = service.buildReport(
+        user: '张三',
+        department: '研发部',
+        date: '2025-12-07',
+        template: ReportService.defaultTemplate,
+        fields: const {'today_work': '', 'tomorrow_plan': ''},
+        lastTomorrow: 'a. 休息',
+      );
+
+      expect(record.fields['today_work'], isEmpty);
+      final todaySection = record.report.split('2、明日工作计划').first;
+      expect(todaySection, isNot(contains('休息')));
+    });
+
     test('keeps same-day draft unchanged', () {
       final draft = {
         'date': '2026-05-19',
