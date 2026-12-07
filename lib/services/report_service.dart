@@ -155,6 +155,37 @@ class ReportService {
     }).join('\n');
   }
 
+  /// 今日工作为空时，用最近一次汇报里进行中的任务给输入框打底。
+  /// 只取最近一次汇报当天的任务，避免把历史积压的旧任务全灌进来；
+  /// 进度只保留有意义百分比（0% 视为还没进展，不写出来）。
+  String buildTodaySeed(List<TaskItem> pendingTasks) {
+    if (pendingTasks.isEmpty) {
+      return '';
+    }
+    final latestDate = pendingTasks
+        .map((task) => task.createdAt)
+        .where((date) => date.isNotEmpty)
+        .fold<String>('', (a, b) => a.compareTo(b) >= 0 ? a : b);
+    final recent = latestDate.isEmpty
+        ? pendingTasks
+        : pendingTasks.where((task) => task.createdAt == latestDate).toList();
+    final seen = <String>{};
+    final lines = <String>[];
+    for (final task in recent) {
+      final name = task.name.trim();
+      if (name.isEmpty || !seen.add(name)) {
+        continue;
+      }
+      final progress = task.progress.trim();
+      final percent = RegExp(r'^(\d{1,3})%$').firstMatch(progress);
+      final keepProgress = percent != null && percent.group(1) != '0';
+      lines.add(keepProgress
+          ? '$name（$progress，待补充今日进展）'
+          : '$name（待补充今日进展）');
+    }
+    return lines.join('\n');
+  }
+
   ReportRecord buildReport({
     required String user,
     required String department,

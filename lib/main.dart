@@ -33,7 +33,7 @@ const _appName = '威智工作汇报器';
 // 注意：此版本号必须与 pubspec.yaml 的 version 字段保持一致！
 // 应用内更新检查依赖此值与 GitHub Release 最新 tag 对比，若忘记
 // 同步更新，会导致安装新版本后仍误报"发现新版本"。
-const _appVersion = '1.3.3';
+const _appVersion = '1.3.4';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -165,22 +165,13 @@ class _HomePageState extends State<HomePage> {
       }
       final preparedDraft = _reports.rollDraftToTodayIfNeeded(draft);
       _applyDraft(preparedDraft, template);
-      // 昨日明日计划是“休息”或今日工作为空时，把最近一次汇报里进行中的任务带进今日工作，
-      // 而不是把“休息”当任务搬过来、也不是让输入框空着。
-      if ((_fieldControllers['today_work']?.text.trim().isEmpty ?? true) &&
+      // 今日工作为空、或残留着“休息”这类非工作内容时，把最近一次汇报里
+      // 进行中的任务带进今日工作，而不是把“休息”当任务、也不是让输入框空着。
+      final todayText = _fieldControllers['today_work']?.text.trim() ?? '';
+      if ((todayText.isEmpty || _reports.isRestDay(todayText)) &&
           pendingTasks.isNotEmpty) {
-        final latestDate = pendingTasks
-            .map((task) => task.createdAt)
-            .where((date) => date.isNotEmpty)
-            .fold<String>('', (a, b) => a.compareTo(b) >= 0 ? a : b);
-        final recent = latestDate.isEmpty
-            ? pendingTasks
-            : pendingTasks
-                .where((task) => task.createdAt == latestDate)
-                .toList();
-        _fieldControllers['today_work']?.text = recent
-            .map((task) => _pendingTaskLine(task.name, task.progress))
-            .join('\n');
+        _fieldControllers['today_work']?.text =
+            _reports.buildTodaySeed(pendingTasks);
       }
       if (!mounted) {
         return;
@@ -386,14 +377,7 @@ class _HomePageState extends State<HomePage> {
         normalized == '预计完成100%';
   }
 
-  /// 把看板里进行中的任务写成今日工作的初始行。
-  /// 进度只保留合法百分比，恒常性工作不带进度。
-  String _pendingTaskLine(String name, String progress) {
-    final percent = RegExp(r'^\d{1,3}%$').hasMatch(progress.trim())
-        ? progress.trim()
-        : '';
-    return percent.isEmpty ? '$name（待补充今日进展）' : '$name（$percent，待补充今日进展）';
-  }
+
   Future<void> _sendToWechat() async {
     final archivePath = await _generateReport(allowAutoSend: false);
     await _deliverReport(_outputController.text.trim(), archivePath: archivePath);

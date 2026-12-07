@@ -126,6 +126,43 @@ void main() {
       expect(rolled['field_tomorrow_plan'], '');
     });
 
+    test('今日工作为空时带入最近一次汇报的进行中任务', () {
+      final seed = service.buildTodaySeed([
+        const TaskItem(
+          id: '1',
+          name: '横琴省赛收尾',
+          progress: '50%',
+          completed: '',
+          planned: '',
+          createdAt: '2026-12-01',
+          status: 'in_progress',
+        ),
+        const TaskItem(
+          id: '2',
+          name: '威智乐园优化',
+          progress: '0%',
+          completed: '',
+          planned: '',
+          createdAt: '2026-12-01',
+          status: 'in_progress',
+        ),
+        const TaskItem(
+          id: '3',
+          name: '很早以前的任务',
+          progress: '30%',
+          completed: '',
+          planned: '',
+          createdAt: '2026-10-01',
+          status: 'in_progress',
+        ),
+      ]);
+
+      expect(seed.split('\n'), [
+        '横琴省赛收尾（50%，待补充今日进展）',
+        '威智乐园优化（待补充今日进展）',
+      ]);
+    });
+
     test('休息日不会被当成今日工作兜底内容', () {
       final record = service.buildReport(
         user: '张三',
