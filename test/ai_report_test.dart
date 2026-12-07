@@ -16,8 +16,7 @@ AiGeneratedReport report({
   return AiGeneratedReport(
     todayTasks: today ??
         const [
-          AiTaskItem(
-              name: '接口联调', progress: '100%', completed: '完成前后端联调'),
+          AiTaskItem(name: '接口联调', progress: '100%', completed: '完成前后端联调'),
         ],
     tomorrowTasks: tomorrow ??
         const [
@@ -125,7 +124,8 @@ a. **接口联调**（100%，完成联调……）
         tomorrowMayBeRestDay: false,
       );
       expect(result.isValid, isFalse);
-      expect(result.issues.map((i) => i.code), contains('today_progress_format'));
+      expect(
+          result.issues.map((i) => i.code), contains('today_progress_format'));
     });
 
     test('占位词“无”被拒绝', () {
@@ -190,7 +190,8 @@ a. **接口联调**（100%，完成联调……）
         tomorrowMayBeRestDay: false,
       );
       expect(result.isValid, isFalse);
-      expect(result.issues.map((i) => i.code), contains('completed_in_tomorrow'));
+      expect(
+          result.issues.map((i) => i.code), contains('completed_in_tomorrow'));
     });
 
     test('休息日仍带任务被拒绝', () {
@@ -216,9 +217,7 @@ a. **接口联调**（100%，完成联调……）
       final result = validator.validate(
         report(today: const [
           AiTaskItem(
-              name: '接口联调',
-              progress: '0%',
-              completed: '用户原始输入未提供今日完成情况'),
+              name: '接口联调', progress: '0%', completed: '用户原始输入未提供今日完成情况'),
         ]),
         tomorrowMayBeRestDay: false,
       );
@@ -243,9 +242,7 @@ a. **接口联调**（100%，完成联调……）
         report(
           today: const [
             AiTaskItem(
-                name: '威智乐园优化',
-                progress: '0%',
-                completed: '继续优化任务开发并收集反馈'),
+                name: '威智乐园优化', progress: '0%', completed: '继续优化任务开发并收集反馈'),
           ],
           tomorrow: const [],
         ),
@@ -253,8 +250,8 @@ a. **接口联调**（100%，完成联调……）
         todaySource: '威智乐园优化（继续优化任务开发并收集反馈）',
       );
       expect(result.isValid, isFalse);
-      expect(
-          result.issues.map((i) => i.code), contains('today_progress_invented'));
+      expect(result.issues.map((i) => i.code),
+          contains('today_progress_invented'));
     });
 
     test('用户没写进度时，留空进度可以通过', () {
@@ -262,16 +259,12 @@ a. **接口联调**（100%，完成联调……）
         report(
           today: const [
             AiTaskItem(
-                name: '威智乐园优化',
-                progress: '',
-                completed: '继续优化任务开发并收集反馈'),
+                name: '威智乐园优化', progress: '', completed: '继续优化任务开发并收集反馈'),
           ],
           // 没写进度的持续工作也要带到明日，但同样不补进度。
           tomorrow: const [
             AiTaskItem(
-                name: '威智乐园优化',
-                progress: '',
-                completed: '继续优化任务开发并收集反馈'),
+                name: '威智乐园优化', progress: '', completed: '继续优化任务开发并收集反馈'),
           ],
         ),
         tomorrowMayBeRestDay: false,
@@ -286,9 +279,7 @@ a. **接口联调**（100%，完成联调……）
         report(
           today: const [
             AiTaskItem(
-                name: '威智乐园优化',
-                progress: '',
-                completed: '继续优化任务开发并收集反馈'),
+                name: '威智乐园优化', progress: '', completed: '继续优化任务开发并收集反馈'),
           ],
           tomorrow: const [],
         ),
@@ -297,8 +288,7 @@ a. **接口联调**（100%，完成联调……）
         tomorrowSourceEmpty: true,
       );
       expect(result.isValid, isFalse);
-      expect(
-          result.issues.map((i) => i.code),
+      expect(result.issues.map((i) => i.code),
           contains('tomorrow_missing_unfinished'));
     });
 
@@ -324,8 +314,8 @@ a. **接口联调**（100%，完成联调……）
         tomorrowSourceEmpty: true,
       );
       expect(result.isValid, isFalse);
-      expect(result.issues.map((i) => i.code),
-          contains('tomorrow_progress_jump'));
+      expect(
+          result.issues.map((i) => i.code), contains('tomorrow_progress_jump'));
     });
 
     test('用户写了进度时，AI 不能省略', () {
@@ -360,8 +350,7 @@ a. **接口联调**（100%，完成联调……）
         tomorrowMayBeRestDay: false,
       );
       expect(result.isValid, isFalse);
-      expect(
-          result.issues.map((i) => i.code), contains('detail_duplicate'));
+      expect(result.issues.map((i) => i.code), contains('detail_duplicate'));
     });
 
     test('sanitize 去掉重复内容，保证不会原样呈现', () {
@@ -515,7 +504,7 @@ a. **接口联调**（100%，完成联调……）
       expect(prompts.last, contains('占位'));
     });
 
-    test('连续不合规时回退本地整理并保留问题清单', () async {
+    test('连续不合规时回退本地整理，问题清单针对最终内容', () async {
       final ai = AiService(
         client: MockClient((request) async {
           return http.Response(
@@ -535,16 +524,66 @@ a. **接口联调**（100%，完成联调……）
       final outcome = await ai.generateStructured(
         config: config,
         todayContent: '接口联调（65%，完成主流程）',
-        tomorrowContent: '完成剩余联调',
+        // 用户自己写的明日进度倒退，本地方案会保留它，并把问题告诉用户。
+        tomorrowContent: '接口联调（预计20%，继续推进）',
         reportDate: '2026-08-26',
         tomorrowMayBeRestDay: false,
         maxAttempts: 2,
       );
 
       expect(outcome.fromLocalFallback, isTrue);
+      // 回退后不再把“AI 输出不是 JSON”这种已丢弃内容的问题丢给用户。
       expect(outcome.unresolvedIssues, isNotEmpty);
+      expect(outcome.unresolvedIssues.join(), contains('倒退'));
       expect(outcome.report.todayTasks, isNotEmpty);
       expect(outcome.report.todayTasks.single.name, contains('接口联调'));
+    });
+
+    test('AI 全部失败时，本地方案也会把今日未完成事项并入明日计划', () async {
+      final ai = AiService(
+        client: MockClient((request) async {
+          return http.Response(
+            jsonEncode({
+              'choices': [
+                {
+                  'message': {'content': '完全不是 JSON'},
+                },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }),
+      );
+
+      final outcome = await ai.generateStructured(
+        config: config,
+        todayContent: '横琴省赛收尾（90%，已清点物资并运回仓库）\n'
+            '威智乐园软件优化（目前在进行本地化检查以及功能优化）',
+        // 用户自己写了明日计划，也不能把今日未完成的事项挤掉。
+        tomorrowContent: '肇庆培训场地布置（继续推进）',
+        reportDate: '2026-12-07',
+        tomorrowMayBeRestDay: false,
+        maxAttempts: 1,
+      );
+
+      expect(outcome.fromLocalFallback, isTrue);
+      final names = outcome.report.tomorrowTasks.map((t) => t.name).toList();
+      expect(names, contains('肇庆培训场地布置'));
+      expect(names, contains('横琴省赛收尾'));
+      expect(names, contains('威智乐园软件优化'));
+      expect(outcome.unresolvedIssues, isEmpty);
+
+      // 括号里没写百分比时是工作内容，不能被当成进度吞掉。
+      final ongoing = outcome.report.todayTasks
+          .firstWhere((task) => task.name == '威智乐园软件优化');
+      expect(ongoing.progress, isEmpty);
+      expect(ongoing.completed, contains('本地化检查'));
+      // 用户自己写的“继续推进”只出现一次，不能渲染成“继续推进，继续推进”。
+      final tomorrowPlan = outcome.report.tomorrowTasks
+          .firstWhere((task) => task.name == '肇庆培训场地布置');
+      expect(tomorrowPlan.progress, isEmpty);
+      expect(tomorrowPlan.completed, '继续推进');
     });
 
     test('接口不支持 response_format 时降级重试', () async {

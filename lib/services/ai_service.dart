@@ -339,9 +339,8 @@ $tomorrowContent
             'messages': [
               {
                 'role': 'system',
-                'content':
-                    '你是严格的工作汇报格式化引擎。只输出一个 JSON 对象，不输出解释、寒暄、Markdown 代码块。'
-                        '禁止虚构事实：只能使用用户输入里已经出现的信息。',
+                'content': '你是严格的工作汇报格式化引擎。只输出一个 JSON 对象，不输出解释、寒暄、Markdown 代码块。'
+                    '禁止虚构事实：只能使用用户输入里已经出现的信息。',
               },
               {'role': 'user', 'content': prompt},
             ],
@@ -425,15 +424,30 @@ $tomorrowContent
       feedback = validation.feedback;
     }
 
+    final local = ReportValidator.sanitize(_localStructured(
+      today,
+      tomorrow,
+      tomorrowMayBeRestDay: tomorrowMayBeRestDay,
+    ));
+    // 最终交给用户的是本地方案，遗留问题也应该针对它，
+    // 而不是把已经丢弃的 AI 输出问题继续显示出来误导用户。
+    final localIssues = _validator
+        .validate(
+          local,
+          tomorrowMayBeRestDay: tomorrowMayBeRestDay,
+          todaySourceEmpty: today.isEmpty,
+          tomorrowSourceEmpty: tomorrow.isEmpty,
+          todaySource: today,
+        )
+        .issues
+        .map((issue) => issue.message)
+        .toList();
+
     return AiGenerationOutcome(
-      report: ReportValidator.sanitize(_localStructured(
-        today,
-        tomorrow,
-        tomorrowMayBeRestDay: tomorrowMayBeRestDay,
-      )),
+      report: local,
       fromLocalFallback: true,
       attempts: attempts,
-      unresolvedIssues: lastIssues.map((issue) => issue.message).toList(),
+      unresolvedIssues: localIssues,
       rawText: lastRaw,
     );
   }
@@ -456,17 +470,25 @@ $tomorrowContent
     final todayTasks = _parser
         .parseTaskLines(today, isTomorrow: false)
         .where((task) => !ReportValidator.isPlaceholder(task.name))
-        .map((task) => AiTaskItem(
-              name: task.name,
-              // 用户原文没写百分比就不补进度，恒常性工作本来就无进度可言。
-              progress: ReportValidator.todayProgressPattern
-                      .hasMatch(task.progress.trim())
-                  ? task.progress
-                  : '',
-              completed: task.completed.trim().isEmpty ? '进行中' : task.completed,
-              planned: task.planned,
-            ))
-        .toList();
+        .map((task) {
+      final rawProgress = task.progress.trim();
+      // 用户没写百分比时（如“目前在进行本地化检查”），括号里是工作内容而不是进度；
+      // 逗号前后两段都属于内容，不能只保留其中一段。
+      if (!ReportValidator.todayProgressPattern.hasMatch(rawProgress)) {
+        final content = _joinParts([rawProgress, task.completed]);
+        return AiTaskItem(
+          name: task.name,
+          completed: content.isEmpty ? '进行中' : content,
+          planned: task.planned,
+        );
+      }
+      return AiTaskItem(
+        name: task.name,
+        progress: rawProgress,
+        completed: task.completed.trim().isEmpty ? '进行中' : task.completed,
+        planned: task.planned,
+      );
+    }).toList();
 
     final trimmedTomorrow = tomorrow.trim();
     final tomorrowIsRest = trimmedTomorrow == '休息' ||
@@ -477,26 +499,50 @@ $tomorrowContent
         : _parser
             .parseTaskLines(trimmedTomorrow, isTomorrow: true)
             .where((task) => !ReportValidator.isPlaceholder(task.name))
-            .map((task) => AiTaskItem(
-                  name: task.name,
-                  progress: task.progress,
-                  completed:
-                      task.completed.trim().isEmpty ? '继续推进' : task.completed,
-                ))
-            .toList();
+            .map((task) {
+            final rawProgress = task.progress.trim();
+            // 用户没写百分比时，括号里写的是计划内容（如“继续推进”），不能当成进度。
+            if (!ReportValidator.tomorrowProgressPattern
+                    .hasMatch(rawProgress) &&
+                !ReportValidator.todayProgressPattern.hasMatch(rawProgress)) {
+              final content = _joinParts([rawProgress, task.completed]);
+              return AiTaskItem(
+                name: task.name,
+                completed: content.isEmpty ? '继续推进' : content,
+              );
+            }
+            final progress =
+                rawProgress.startsWith('预计') ? rawProgress : '预计$rawProgress';
+            return AiTaskItem(
+              name: task.name,
+              progress: progress,
+              completed:
+                  task.completed.trim().isEmpty ? '继续推进' : task.completed,
+            );
+          }).toList();
 
-    // 明日输入为空时，把今日未完成的事项带到明日，避免明日计划整段空白。
-    if (tomorrowTasks.isEmpty && !tomorrowIsRest) {
-      final carried = <String>{};
+    // 今日未完成的事项必须出现在明日计划里：明日输入为空时全部顺延，
+    // 用户自己写了明日计划时也要把漏掉的补上，否则持续性工作会凭空消失。
+    if (!tomorrowIsRest) {
+      final existing = [
+        for (final task in tomorrowTasks)
+          ReportValidator.normalizeName(task.name),
+      ].where((name) => name.isNotEmpty).toList();
       for (final task in todayTasks) {
         final percent = ReportValidator.parsePercent(task.progress);
         // 今日没写进度的持续工作同样属于未完成，必须带到明日。
-        final unfinished = percent == null ||
-            percent < 100 ||
-            task.planned.trim().isNotEmpty;
-        if (!unfinished || !carried.add(task.name)) {
+        final unfinished =
+            percent == null || percent < 100 || task.planned.trim().isNotEmpty;
+        if (!unfinished) {
           continue;
         }
+        final key = ReportValidator.normalizeName(task.name);
+        if (key.isEmpty ||
+            existing.any((other) =>
+                other == key || other.contains(key) || key.contains(other))) {
+          continue;
+        }
+        existing.add(key);
         final content =
             task.planned.trim().isNotEmpty ? task.planned : task.completed;
         tomorrowTasks.add(AiTaskItem(
@@ -511,6 +557,37 @@ $tomorrowContent
       tomorrowTasks: tomorrowTasks,
       tomorrowIsRest: tomorrowIsRest,
     );
+  }
+
+  /// 把括号里被逗号拆开的几段内容拼回去，跳过空段与完全相同的段。
+  String _joinParts(List<String> parts) {
+    final kept = <String>[];
+    for (final part in parts) {
+      final text = part.trim();
+      if (text.isEmpty || kept.contains(text)) {
+        continue;
+      }
+      kept.add(text);
+    }
+    return kept.join('，');
+  }
+
+  /// 今日还没做完的事项名，用于在 prompt 里点名要求它们必须出现在明日计划。
+  List<String> _unfinishedTaskNames(String todayContent) {
+    final names = <String>[];
+    for (final task
+        in _parser.parseTaskLines(todayContent, isTomorrow: false)) {
+      if (ReportValidator.isPlaceholder(task.name)) {
+        continue;
+      }
+      final percent = ReportValidator.parsePercent(task.progress);
+      final unfinished =
+          percent == null || percent < 100 || task.planned.trim().isNotEmpty;
+      if (unfinished && !names.contains(task.name)) {
+        names.add(task.name);
+      }
+    }
+    return names;
   }
 
   /// 构造 JSON 契约 prompt。格式规则与 ReportValidator 的校验规则一一对应，
@@ -536,10 +613,15 @@ $tomorrowContent
           buffer.writeln('  · 子目标：${sub.title}$status');
         }
       }
-      buffer.writeln(
-          '要求：若今日工作与某子目标相关，任务名尽量沿用子目标的措辞，便于对齐；'
+      buffer.writeln('要求：若今日工作与某子目标相关，任务名尽量沿用子目标的措辞，便于对齐；'
           '但不得为了对齐而编造未发生的进展。月度目标只是命名参考，'
           '用户原始输入里没出现的任务绝不能出现在结果中。');
+      buffer.writeln();
+    }
+
+    final mustCarry = _unfinishedTaskNames(todayContent);
+    if (mustCarry.isNotEmpty) {
+      buffer.writeln('今日未完成、明日必须逐条出现的事项（任务名保持一致）：${mustCarry.join('、')}');
       buffer.writeln();
     }
 
@@ -558,30 +640,24 @@ $tomorrowContent
 
     buffer.writeln('格式硬性规则（违反会被程序拒绝并要求重写）：');
     buffer.writeln('1. "today" 至少一条；每条 name 必须是真实任务名，不能是“无/暂无/未提及”等占位词。');
-    buffer.writeln(
-        '2. "today" 的 progress 只有在用户原文对该事项写了百分比时才填，且必须是纯百分比，'
+    buffer.writeln('2. "today" 的 progress 只有在用户原文对该事项写了百分比时才填，且必须是纯百分比，'
         '例如 "65%"、"100%"；严禁出现“预计”。'
         '用户原文没写百分比的事项（恒常性工作、日常持续性工作，如技术支持、日常答疑、持续跟进），'
         'progress 必须留空字符串 ""，严禁自行补 "0%" 或其他任何数字。');
     buffer.writeln(
         '3. "today" 的 completed 必填；planned 只在用户原文写了后续/继续/明日/下一步时才填，否则留空字符串。'
         'completed 和 planned 不能是同一句话或近义重复：用户原句只有一段描述时，只写进 completed，planned 留空。');
-    buffer.writeln(
-        '4. "tomorrow" 的项目性工作 progress 写成 "预计80%" 形式，且不得低于该任务今日进度；'
+    buffer.writeln('4. "tomorrow" 的项目性工作 progress 写成 "预计80%" 形式，且不得低于该任务今日进度；'
         '日常持续性工作（如技术支持、持续跟进）progress 留空，content 写预计完成内容。');
-    buffer.writeln(
-        '5. 今日已 100% 完成且没有后续内容的事项，不得出现在 "tomorrow" 中；'
-        '但只要 "today" 里存在进度低于 100% 或写了 planned 的事项，'
-        '"tomorrow" 就绝不能是空数组，必须逐条写出这些未完成事项明天预计做什么。');
-    buffer.writeln(
-        '6. 任何字段都不得以省略号“……”或“...”结尾，不得包含 **、#、- 等 Markdown 标记。');
-    buffer.writeln(
-        '7. 条目之间不得重复；同类事项请合并，每个数组最多 15 条。');
-    buffer.writeln(
-        '8. 只能使用用户输入中出现的事实，不得编造任务、客户、数字、风险或成果。');
+    buffer.writeln('5. 今日已 100% 完成且没有后续内容的事项，不得出现在 "tomorrow" 中；'
+        '只要 "today" 里存在进度低于 100%、写了 planned 或没有写进度的事项，'
+        '"tomorrow" 就绝不能是空数组：这些事项必须逐条出现在 "tomorrow" 里，'
+        '写明明天预计做什么，即使用户自己写了明日计划也要合并进去，不能漏。');
+    buffer.writeln('6. 任何字段都不得以省略号“……”或“...”结尾，不得包含 **、#、- 等 Markdown 标记。');
+    buffer.writeln('7. 条目之间不得重复；同类事项请合并，每个数组最多 15 条。');
+    buffer.writeln('8. 只能使用用户输入中出现的事实，不得编造任务、客户、数字、风险或成果。');
     if (tomorrowMayBeRestDay) {
-      buffer.writeln(
-          '9. 汇报日期 $reportDate，明天可能是休息日：若用户已确认休息，'
+      buffer.writeln('9. 汇报日期 $reportDate，明天可能是休息日：若用户已确认休息，'
           '则 "tomorrow" 输出空数组且 "tomorrow_is_rest" 为 true。');
     } else {
       buffer.writeln('9. 汇报日期 $reportDate，"tomorrow_is_rest" 固定为 false。');
